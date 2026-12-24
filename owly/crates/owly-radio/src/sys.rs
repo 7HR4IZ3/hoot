@@ -12,6 +12,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use crate::radio::MacAddr;
+use owly_awdl::tlv::{HtCapabilities, VHT_80};
 
 use crate::nl80211::{Kind, Nl80211, Wiphy};
 use crate::rtnl::Rtnl;
@@ -68,6 +69,10 @@ pub trait Ops: Send + Sync {
     fn leave_ibss(&self, iface: &str) -> io::Result<()>;
     /// Starts a P2P group owner on `freq` (HT20), beaconing as `mac`.
     fn start_go(&self, iface: &str, freq: u32, mac: MacAddr) -> io::Result<()>;
+    /// Makes an AWDL peer a station of the AP on `iface`; `wide` when the AP
+    /// is 80 MHz wide.
+    fn add_station(&self, iface: &str, mac: MacAddr, aid: u16, wide: bool) -> io::Result<()>;
+    fn del_station(&self, iface: &str, mac: MacAddr) -> io::Result<()>;
     /// Sets `/proc/sys/<key>`, with `key` in slashes.
     fn sysctl(&self, key: &str, value: &str) -> io::Result<()>;
     /// mt76's debugfs directory for this wiphy.
@@ -292,6 +297,19 @@ impl Ops for System {
 
     fn start_go(&self, iface: &str, freq: u32, mac: MacAddr) -> io::Result<()> {
         Nl80211::open()?.start_go(self.ifindex(iface)?, freq, mac)
+    }
+
+    fn add_station(&self, iface: &str, mac: MacAddr, aid: u16, wide: bool) -> io::Result<()> {
+        let (ht, vht) = if wide {
+            (HtCapabilities::TWO_STREAMS_40, Some(&VHT_80))
+        } else {
+            (HtCapabilities::TWO_STREAMS, None)
+        };
+        Nl80211::open()?.new_station(self.ifindex(iface)?, mac, aid, &ht, vht)
+    }
+
+    fn del_station(&self, iface: &str, mac: MacAddr) -> io::Result<()> {
+        Nl80211::open()?.del_station(self.ifindex(iface)?, mac)
     }
 
     fn sysctl(&self, key: &str, value: &str) -> io::Result<()> {

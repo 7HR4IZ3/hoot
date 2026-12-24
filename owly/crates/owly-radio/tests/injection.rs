@@ -328,6 +328,14 @@ impl Ops for FakeOps {
         self.ifaces.lock().unwrap().get_mut(iface).unwrap().freq = Some(freq);
         Ok(())
     }
+    fn add_station(&self, iface: &str, mac: MacAddr, aid: u16, wide: bool) -> io::Result<()> {
+        self.call(format!("station {iface} {mac} {aid} {wide}"));
+        Ok(())
+    }
+    fn del_station(&self, iface: &str, mac: MacAddr) -> io::Result<()> {
+        self.call(format!("gone {iface} {mac}"));
+        Ok(())
+    }
     fn leave_ibss(&self, iface: &str) -> io::Result<()> {
         self.call(format!("leave {iface}"));
         if let Some(i) = self.ifaces.lock().unwrap().get_mut(iface) {
@@ -433,6 +441,7 @@ impl Fx {
                 "ch=$(sed -n 's/^channel=//p' \"$1\")\n\
                  cp \"$1\" {d}/hostapd.conf.$ch\n\
                  if [ -e {d}/hostapd.fail.$ch ]; then exit 1; fi\n\
+                 if [ -e {d}/hostapd.narrow ] && grep -q ieee80211ac \"$1\"; then exit 1; fi\n\
                  echo $ch > {d}/hostapd.channel\n\
                  trap 'rm -f {d}/hostapd.channel; exit 0' TERM\n\
                  while :; do sleep 0.1; done\n"
@@ -1349,6 +1358,66 @@ async fn concurrent_mode_runs_exclusive_with_wi_fi_disconnected() {
     assert!(calls.iter().any(|c| c.starts_with("join ")), "{calls:?}");
     backend.down().await.unwrap();
     assert_eq!(fx.journal(), None);
+}
+
+/// The RTL8852BE: shared, but with no Wi-Fi to share it runs a hidden AP.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_mode_runs_exclusive_with_wi_fi_disconnected() {
+    let fx = Fx::with(|o| {
+        o.driver = "rtw89_8852be".into();
+        o.wiphy
+            .lock()
+            .unwrap()
+            .iftypes
+            .retain(|t| *t != IfType::Adhoc);
+    });
+    let caps = fx.backend().probe();
+    assert_eq!(caps.mode, Some(Mode::Shared), "{caps:?}");
+    fx.ops.ifaces.lock().unwrap().get_mut(STATION).unwrap().freq = None;
+    let caps = fx.backend().probe();
+    assert_eq!(caps.mode, Some(Mode::Exclusive), "{caps:?}");
+    let mut backend = fx.backend();
+    backend.up().await.unwrap();
+    backend.down().await.unwrap();
+    assert_eq!(fx.journal(), None);
+}
+
+/// Each phone gets an entry of its own in the RTL8852BE, on the widest
+/// channel that starts, and is told what the radio receives there.
+#[tokio::test(flavor = "multi_thread")]
+async fn peers_become_stations_of_the_hidden_ap() {
+    for wide in [true, false] {
+        let fx = Fx::with(|o| {
+            o.driver = "rtw89_8852be".into();
+            o.wiphy
+                .lock()
+                .unwrap()
+                .iftypes
+                .retain(|t| *t != IfType::Adhoc);
+        });
+        fx.ops.ifaces.lock().unwrap().get_mut(STATION).unwrap().freq = None;
+        if !wide {
+            std::fs::write(fx.dir.path().join("hostapd.narrow"), "").unwrap();
+        }
+        let mut backend = fx.backend();
+        backend.up().await.unwrap();
+        let want = format!("station {AP} {PHONE} 1 {wide}");
+        for _ in 0..100 {
+            if fx.ops.calls().contains(&want) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(fx.ops.calls().contains(&want), "{:?}", fx.ops.calls());
+        let awdl = fx.awdl();
+        assert_eq!((awdl.vht, awdl.ht.width40()), (wide, wide));
+        assert!(awdl.accept_addba && !awdl.no_ack);
+        assert_eq!(awdl.ht.rx_mcs, 0xffff);
+        let conf = std::fs::read_to_string(fx.dir.path().join("hostapd.conf.44")).unwrap();
+        assert_eq!(conf.contains("vht_oper_centr_freq_seg0_idx=42\n"), wide);
+        backend.down().await.unwrap();
+        assert_eq!(fx.journal(), None);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

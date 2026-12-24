@@ -54,6 +54,15 @@ pub struct Quirk {
     /// never sends group frames from the ad-hoc cell.
     #[serde(default)]
     pub unicast_groups: bool,
+    /// For a shared card that's known to work in exclusive mode too: with
+    /// Wi-Fi not connected, run that instead of refusing.
+    #[serde(default)]
+    pub exclusive_offline: bool,
+    /// With a hidden AP, make each AWDL peer a station of it, on a channel
+    /// as wide as the card takes. For chips that hold frames to and from
+    /// an address they have no entry for.
+    #[serde(default)]
+    pub ap_stations: bool,
     /// Leave and rejoin the ad-hoc cell this often, in seconds: the
     /// firmware stops sending to its stations from the cell's first beacon.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1,0 +1,11 @@
+Package {
+    name: "hoot"
+    version: "0.1.0"
+    entry: "hoot.main"
+    caps: [.Fs, .Process, .Env, .Stdio, .Clock]
+    deps: [
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+        Dep { name: "ui.tokens" }
+    ]
+}

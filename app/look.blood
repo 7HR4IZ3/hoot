@@ -1,0 +1,185 @@
+/// Hoot's colours, type and drawn shapes.
+namespace hoot
+
+/// Bundled Inter, in the slots `main` registers.
+pub const TEXT: u8 = 16
+pub const MEDIUM: u8 = 17
+pub const SEMI: u8 = 18
+pub const DISPLAY: u8 = 19
+
+pub fn moon() -> ui.Color { ui.Color.from_rgb(0xF5F5F7, 1.0) }
+pub fn dusk() -> ui.Color { ui.Color.from_rgb(0x8D919C, 1.0) }
+pub fn amber() -> ui.Color { ui.Color.from_rgb(0xFFB84D, 1.0) }
+pub fn mint() -> ui.Color { ui.Color.from_rgb(0x5FD6A2, 1.0) }
+pub fn coral() -> ui.Color { ui.Color.from_rgb(0xFF7E6B, 1.0) }
+/// The window, and what lies on it. Solid, since see-through white blends too bright here.
+pub fn night() -> ui.Color { ui.Color.from_rgb(0x0F1013, 1.0) }
+pub fn panel() -> ui.Color { ui.Color.from_rgb(0x1A1B20, 1.0) }
+pub fn raised() -> ui.Color { ui.Color.from_rgb(0x282A31, 1.0) }
+pub fn line() -> ui.Color { ui.Color.from_rgb(0x212329, 1.0) }
+
+/// A device's colour, the same each time it's seen.
+pub fn hue(name: str) -> ui.Color {
+    let sum: u64 = 7
+    for c in name.chars() { sum = (sum * 31 + c.to_u64()) % 1_000_003 }
+    let hues: [u32; 5] = [0x5B8DEF, 0x2FA7A0, 0xE0765E, 0xA57BDB, 0xD4699A]
+    ui.Color.from_rgb(hues[sum % 5], 1.0)
+}
+
+pub fn font(size: f32, face: u8) -> ui.Font { ui.Font { size_pt: size, face, explicit_face: true, align: .Center } }
+
+const PI: f32 = 3.1415927
+
+priv fn stroke(width: f32, ink: ui.Color) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
+}
+
+priv fn disc(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, ink: ui.Color) {
+    if r > 0.2 { c.arc(ui.canvas.Pt.new(x, y), r / 2.0, 0.0, 2.0 * PI, ui.canvas.StrokeStyle { width: r, ink }) }
+}
+
+/// The owl, `k` being its size: 1 is 150 points across. `open` is how awake it is, from 0 to 1.
+/// Awake it has amber eyes; asleep, two lids.
+pub fn owl(mut c: ui.canvas.Ctx, x: f32, y: f32, k: f32, open: f32) {
+    let coat = ui.Color.mix_srgb(ui.Color.from_rgb(0x363E55, 1.0), ui.Color.from_rgb(0x5F6DA6, 1.0), open)
+    let belly = ui.Color.mix_srgb(coat, night(), 0.22)
+    for side in [-1.0f32, 1.0] {
+        // The ears, under the head, perking up as it wakes.
+        // Filled, then edged with round strokes, since triangles alone have rough edges.
+        let tip = ui.canvas.Pt.new(x + side * 57.0 * k, y - (72.0 + 6.0 * open) * k)
+        let near = ui.canvas.Pt.new(x + side * 16.0 * k, y - 55.0 * k)
+        let far = ui.canvas.Pt.new(x + side * 55.0 * k, y - 29.0 * k)
+        c.tri_solid(tip, near, far, coat, 0)
+        c.line(near, tip, stroke(9.0 * k, coat))
+        c.line(tip, far, stroke(9.0 * k, coat))
+    }
+    disc(mut c, x, y, 68.0 * k, coat)
+    for side in [-1.0f32, 1.0] { disc(mut c, x + side * 25.0 * k, y - 4.0 * k, 33.0 * k, belly) }
+    for side in [-1.0f32, 1.0] {
+        let ex = x + side * 25.0 * k
+        let ey = y - 4.0 * k
+        if open > 0.12 {
+            disc(mut c, ex, ey, 25.0 * k * open, moon())
+            disc(mut c, ex, ey, 18.5 * k * open, amber())
+            disc(mut c, ex, ey, 11.0 * k * open, night())
+            disc(mut c, ex + 4.5 * k, ey - 5.0 * k, 3.6 * k * open, moon())
+        }
+        let shut = ui.clamp01(1.0 - open * 3.0)
+        if shut > 0.0 {
+            c.arc(ui.canvas.Pt.new(ex, ey - 6.0 * k), 17.0 * k, PI * 0.18, PI * 0.82, stroke(4.5 * k, dusk().with_alpha(shut)))
+        }
+    }
+    let b = stroke(7.0 * k, ui.Color.mix_srgb(dusk(), amber(), open))
+    c.line(ui.canvas.Pt.new(x - 4.0 * k, y + 21.0 * k), ui.canvas.Pt.new(x, y + 28.0 * k), b)
+    c.line(ui.canvas.Pt.new(x + 4.0 * k, y + 21.0 * k), ui.canvas.Pt.new(x, y + 28.0 * k), b)
+}
+
+/// How open the eyes are for a moment every few seconds.
+pub fn blink(t: ui.Time) -> f32 {
+    let p = t.cycle_ms(5200)
+    if p > 0.035 { return 1.0 }
+    let q = (p / 0.035 - 0.5).abs() * 2.0
+    q * q
+}
+
+/// Waves running outwards from the owl while it listens.
+pub fn waves(mut c: ui.canvas.Ctx, t: ui.Time, size: f32, live: f32) {
+    if live < 0.01 { return }
+    let m = size / 2.0
+    for i in 0..3u64 {
+        let p = t.cycle_ms(5400) + i.to_f32() / 3.0
+        if p >= 1.0 { p -= 1.0 }
+        // Eases out, and fades at both ends so none pops in.
+        let grown = 1.0 - (1.0 - p) * (1.0 - p)
+        let seen = std.num.min<f32>(p * 5.0, 1.0) * (1.0 - p) * live
+        c.arc(ui.canvas.Pt.new(m, m), m * (0.44 + 0.54 * grown), 0.0, 2.0 * PI, ui.canvas.StrokeStyle { width: 1.25, ink: moon().with_alpha(0.16 * seen) })
+    }
+}
+
+/// A ring filled to `level`.
+pub fn dial(mut c: ui.canvas.Ctx, size: f32, width: f32, level: f32, ink: ui.Color) {
+    let mid = ui.canvas.Pt.new(size / 2.0, size / 2.0)
+    let r = (size - width) / 2.0
+    c.arc(mid, r, 0.0, 2.0 * PI, ui.canvas.StrokeStyle { width, ink: raised() })
+    if level > 0.001 { c.ring(mid, r, 0.0 - PI / 2.0, 1.5 * PI, level, stroke(width, ink)) }
+}
+
+/// A piece of ring that goes round, for when there's no telling how far.
+pub fn chase(mut c: ui.canvas.Ctx, t: ui.Time, size: f32, width: f32, ink: ui.Color) {
+    let a = t.cycle_ms(1300) * 2.0 * PI
+    let mid = ui.canvas.Pt.new(size / 2.0, size / 2.0)
+    c.arc(mid, (size - width) / 2.0, 0.0, 2.0 * PI, ui.canvas.StrokeStyle { width, ink: raised() })
+    c.arc(mid, (size - width) / 2.0, a, a + 1.4, stroke(width, ink))
+}
+
+@derive(Copy, Eq)
+pub enum Glyph { Cross, Up, Folder, Link, Plus }
+
+pub fn glyph(mut c: ui.canvas.Ctx, size: f32, kind: Glyph, ink: ui.Color) {
+    let k = size / 16.0
+    let st = stroke(1.6 * k, ink)
+    match kind {
+        .Cross => { c.line(pt(k, 4.5, 4.5), pt(k, 11.5, 11.5), st); c.line(pt(k, 11.5, 4.5), pt(k, 4.5, 11.5), st) }
+        .Plus => { c.line(pt(k, 8.0, 3.5), pt(k, 8.0, 12.5), st); c.line(pt(k, 3.5, 8.0), pt(k, 12.5, 8.0), st) }
+        .Up => { c.line(pt(k, 4.0, 10.0), pt(k, 8.0, 6.0), st); c.line(pt(k, 8.0, 6.0), pt(k, 12.0, 10.0), st) }
+        .Folder => {
+            c.line(pt(k, 2.5, 12.5), pt(k, 13.5, 12.5), st)
+            c.line(pt(k, 2.5, 12.5), pt(k, 2.5, 4.0), st)
+            c.line(pt(k, 2.5, 4.0), pt(k, 6.0, 4.0), st)
+            c.line(pt(k, 6.0, 4.0), pt(k, 7.5, 5.8), st)
+            c.line(pt(k, 7.5, 5.8), pt(k, 13.5, 5.8), st)
+            c.line(pt(k, 13.5, 5.8), pt(k, 13.5, 12.5), st)
+        }
+        .Link => {
+            c.line(pt(k, 4.5, 11.5), pt(k, 11.5, 4.5), st)
+            c.line(pt(k, 6.0, 4.5), pt(k, 11.5, 4.5), st)
+            c.line(pt(k, 11.5, 10.0), pt(k, 11.5, 4.5), st)
+        }
+    }
+}
+
+priv fn pt(k: f32, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x * k, y * k) }
+
+@derive(Copy, Eq, Show)
+pub enum Shape { Phone, Tablet, Laptop, Other }
+
+/// What kind of device a name suggests.
+pub fn shape_of(name: str) -> Shape {
+    if name.contains("iPhone") || name.contains("Pixel") || name.contains("Galaxy") { return .Phone }
+    if name.contains("iPad") { return .Tablet }
+    if name.contains("Mac") { return .Laptop }
+    .Other
+}
+
+priv fn frame(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, r: f32, st: ui.canvas.StrokeStyle) {
+    let (l, t, e, b) = (x - w / 2.0, y - h / 2.0, x + w / 2.0, y + h / 2.0)
+    c.line(ui.canvas.Pt.new(l + r, t), ui.canvas.Pt.new(e - r, t), st)
+    c.line(ui.canvas.Pt.new(l + r, b), ui.canvas.Pt.new(e - r, b), st)
+    c.line(ui.canvas.Pt.new(l, t + r), ui.canvas.Pt.new(l, b - r), st)
+    c.line(ui.canvas.Pt.new(e, t + r), ui.canvas.Pt.new(e, b - r), st)
+    c.arc(ui.canvas.Pt.new(l + r, t + r), r, PI, 1.5 * PI, st)
+    c.arc(ui.canvas.Pt.new(e - r, t + r), r, 1.5 * PI, 2.0 * PI, st)
+    c.arc(ui.canvas.Pt.new(e - r, b - r), r, 0.0, 0.5 * PI, st)
+    c.arc(ui.canvas.Pt.new(l + r, b - r), r, 0.5 * PI, PI, st)
+}
+
+/// A line drawing of the device, in a box `size` across.
+pub fn device(mut c: ui.canvas.Ctx, size: f32, shape: Shape) {
+    let m = size / 2.0
+    let k = size / 100.0
+    let st = stroke(std.num.max<f32>(4.6 * k, 1.8), ui.Color.from_rgb(0xFFFFFF, 1.0))
+    match shape {
+        .Phone => {
+            frame(mut c, m, m, 27.0 * k, 50.0 * k, 7.0 * k, st)
+            c.line(ui.canvas.Pt.new(m - 3.5 * k, m - 17.5 * k), ui.canvas.Pt.new(m + 3.5 * k, m - 17.5 * k), st)
+        }
+        .Tablet => {
+            frame(mut c, m, m, 38.0 * k, 50.0 * k, 6.0 * k, st)
+            c.line(ui.canvas.Pt.new(m - 5.0 * k, m + 17.5 * k), ui.canvas.Pt.new(m + 5.0 * k, m + 17.5 * k), st)
+        }
+        _ => {
+            frame(mut c, m, m - 4.0 * k, 44.0 * k, 30.0 * k, 5.0 * k, st)
+            c.line(ui.canvas.Pt.new(m - 29.0 * k, m + 19.0 * k), ui.canvas.Pt.new(m + 29.0 * k, m + 19.0 * k), st)
+        }
+    }
+}

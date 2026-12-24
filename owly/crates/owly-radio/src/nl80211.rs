@@ -8,6 +8,7 @@
 use std::io;
 
 use crate::radio::MacAddr;
+use owly_awdl::tlv::HtCapabilities;
 
 use crate::netlink::{Attrs, Genl, NLM_F_DUMP, as_str, as_u32, attr, attrs};
 
@@ -18,6 +19,8 @@ const CMD_SET_INTERFACE: u8 = 6;
 const CMD_NEW_INTERFACE: u8 = 7;
 const CMD_DEL_INTERFACE: u8 = 8;
 const CMD_START_AP: u8 = 15;
+const CMD_NEW_STATION: u8 = 19;
+const CMD_DEL_STATION: u8 = 20;
 const CMD_REQ_SET_REG: u8 = 27;
 const CMD_GET_REG: u8 = 31;
 const CMD_JOIN_IBSS: u8 = 43;
@@ -34,8 +37,12 @@ const ATTR_BEACON_INTERVAL: u16 = 12;
 const ATTR_DTIM_PERIOD: u16 = 13;
 const ATTR_BEACON_HEAD: u16 = 14;
 const ATTR_BEACON_TAIL: u16 = 15;
+const ATTR_STA_AID: u16 = 16;
+const ATTR_STA_LISTEN_INTERVAL: u16 = 18;
+const ATTR_STA_SUPPORTED_RATES: u16 = 19;
 const ATTR_WIPHY_BANDS: u16 = 22;
 const ATTR_MNTR_FLAGS: u16 = 23;
+const ATTR_HT_CAPABILITY: u16 = 31;
 const ATTR_SUPPORTED_IFTYPES: u16 = 32;
 const ATTR_REG_ALPHA2: u16 = 33;
 const ATTR_BSS_BASIC_RATES: u16 = 36;
@@ -44,11 +51,13 @@ const ATTR_WIPHY_CHANNEL_TYPE: u16 = 39;
 const ATTR_SSID: u16 = 52;
 const ATTR_AUTH_TYPE: u16 = 53;
 const ATTR_FREQ_FIXED: u16 = 60;
+const ATTR_STA_FLAGS2: u16 = 67;
 const ATTR_AP_ISOLATE: u16 = 96;
 const ATTR_INTERFACE_COMBINATIONS: u16 = 120;
 const ATTR_SOFTWARE_IFTYPES: u16 = 121;
 const ATTR_HIDDEN_SSID: u16 = 126;
 const ATTR_FEATURE_FLAGS: u16 = 143;
+const ATTR_VHT_CAPABILITY: u16 = 157;
 const ATTR_CHANNEL_WIDTH: u16 = 159;
 const ATTR_CENTER_FREQ1: u16 = 160;
 const ATTR_SPLIT_WIPHY_DUMP: u16 = 174;
@@ -74,6 +83,10 @@ const CHAN_WIDTH_20: u32 = 1;
 const AUTHTYPE_OPEN_SYSTEM: u32 = 0;
 const HIDDEN_SSID_NOT_IN_USE: u32 = 0;
 const FEATURE_ACTIVE_MONITOR: u32 = 1 << 17;
+const STA_FLAG_AUTHORIZED: u32 = 1 << 1;
+const STA_FLAG_WME: u32 = 1 << 3;
+/// 6 to 54 Mbit/s, in 500 kbit/s units: what every HT device receives.
+const OFDM_RATES: [u8; 8] = [12, 18, 24, 36, 48, 72, 96, 108];
 
 /// An interface type, as nl80211 numbers them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -501,6 +514,48 @@ impl Nl80211 {
             .bytes(ATTR_BEACON_HEAD, &head)
             .bytes(ATTR_BEACON_TAIL, &tail);
         self.genl.request(CMD_START_AP, 0, &a).map(drop)
+    }
+
+    /// Makes `mac` a station of the AP on `ifindex`, as if it had joined:
+    /// the driver then has an entry of its own for it, with these
+    /// capabilities.
+    pub fn new_station(
+        &mut self,
+        ifindex: u32,
+        mac: MacAddr,
+        aid: u16,
+        ht: &HtCapabilities,
+        vht: Option<&[u8; 12]>,
+    ) -> io::Result<()> {
+        // struct nl80211_sta_flag_update: which flags, and their values.
+        let flags = STA_FLAG_AUTHORIZED | STA_FLAG_WME;
+        let mut update = [0u8; 8];
+        update[..4].copy_from_slice(&flags.to_ne_bytes());
+        update[4..].copy_from_slice(&flags.to_ne_bytes());
+        // struct ieee80211_ht_cap: capabilities, A-MPDU parameters, the
+        // MCS set, and fields that stay zero.
+        let mut cap = [0u8; 26];
+        cap[..2].copy_from_slice(&ht.capabilities.to_le_bytes());
+        cap[2] = ht.ampdu_params;
+        cap[3..7].copy_from_slice(&ht.rx_mcs.to_le_bytes());
+        let mut a = Attrs::new();
+        a.u32(ATTR_IFINDEX, ifindex)
+            .bytes(ATTR_MAC, &mac.0)
+            .bytes(ATTR_STA_SUPPORTED_RATES, &OFDM_RATES)
+            .u16(ATTR_STA_AID, aid)
+            .u16(ATTR_STA_LISTEN_INTERVAL, 1)
+            .bytes(ATTR_STA_FLAGS2, &update)
+            .bytes(ATTR_HT_CAPABILITY, &cap);
+        if let Some(vht) = vht {
+            a.bytes(ATTR_VHT_CAPABILITY, vht);
+        }
+        self.genl.request(CMD_NEW_STATION, 0, &a).map(drop)
+    }
+
+    pub fn del_station(&mut self, ifindex: u32, mac: MacAddr) -> io::Result<()> {
+        let mut a = Attrs::new();
+        a.u32(ATTR_IFINDEX, ifindex).bytes(ATTR_MAC, &mac.0);
+        self.genl.request(CMD_DEL_STATION, 0, &a).map(drop)
     }
 
     /// Drops a station's association.

@@ -1,0 +1,435 @@
+/// The window.
+namespace hoot
+
+/// `text` cut to fit `w` points: at the end, or in the middle to keep a file's ending.
+priv fn fit(mut v: ui.View<Msg>, text: str, f: ui.Font, w: f32, middle: bool) -> str {
+    let all: view str = text
+    if v.measure_text(all, f) <= w { return text.clone() }
+    let cuts: Vec<u64> = []
+    for i in 0..=text.len() { if text.is_char_boundary(i) { cuts.push(i) } }
+    let keep = cuts.len() - 1
+    while keep > 3 {
+        keep -= 1
+        let tail = if middle { std.num.min<u64>(keep / 2, 9) } else { 0u64 }
+        let head: view str = text[0..cuts[keep - tail]]
+        let end: view str = text[cuts[cuts.len() - 1 - tail]..]
+        let short = "${head}…${end}"
+        if v.measure_text(short, f) <= w { return short }
+    }
+    "…"
+}
+
+/// `text` broken into lines of at most `w` points.
+priv fn wrap(mut v: ui.View<Msg>, text: str, f: ui.Font, w: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    let now: str = ""
+    for word in text.split(" ") {
+        let next = if now.len() == 0 { word.clone() } else { "$now $word" }
+        if now.len() > 0 && v.measure_text(next, f) > w {
+            out.push(now)
+            now = word.clone()
+        } else {
+            now = next
+        }
+    }
+    out.push(now)
+    out
+}
+
+priv fn ink(mut v: ui.View<Msg>, size: f32, face: u8, c: ui.Color) -> ui.StyleId { v.style(ui.Style { font: font(size, face), color: .Some(c) }) }
+
+priv fn lit(c: ui.Color, by: f32) -> ui.Color { ui.Color.mix_srgb(c, ui.Color.from_rgb(0xFFFFFF, 1.0), by) }
+
+/// A button `h` points high. `main` is the one thing to do next.
+priv fn press(mut v: ui.View<Msg>, key: str, label: str, main: bool, w: ui.Sizing, h: f32, move msg: Msg) {
+    let fill = if main { moon() } else { raised() }
+    let st = v.style(ui.Style {
+        bg: .Some(fill)
+        hover_bg: .Some(if main { ui.Color.from_rgb(0xFFFFFF, 1.0) } else { lit(fill, 0.07) })
+        pressed_bg: .Some(ui.Color.mix_srgb(fill, night(), 0.2))
+        corners: .Capsule
+        pad: ui.Insets.xy(16.0, 0.0)
+    })
+    let text = ink(mut v, if h > 40.0 { 15.0 } else { 13.5 }, SEMI, if main { night() } else { moon() })
+    v.row(key, ui.Box { w, h: .Fixed(h), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.text("label", label, text)
+    }
+}
+
+/// A round button with a picture.
+priv fn icon(mut v: ui.View<Msg>, key: str, kind: Glyph, move msg: Msg) {
+    let st = v.style(ui.Style { corners: .Circle, bg: .Some(ui.Color.clear()), hover_bg: .Some(raised()), pressed_bg: .Some(line()) })
+    v.col(key, ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.canvas("glyph", ui.Size { w: 16.0, h: 16.0 }) { mut c, _ => glyph(mut c, 16.0, kind, dusk()) }
+    }
+}
+
+/// Being visible: four choices and a pill that slides between them.
+priv fn choices(s: State, mut v: ui.View<Msg>, w: f32) {
+    let cell = (w - 6.0) / 4.0
+    let at = v.spring("choice", s.choice.to_f32(), ui.motion.MORPH)
+    let track = v.style(ui.Style { bg: .Some(panel()), corners: .Capsule, pad: ui.Insets.all(3.0) })
+    let shift = v.style(ui.Style { pad: ui.Insets { left: std.num.max<f32>(at * cell, 0.0) } })
+    let pill = v.style(ui.Style { corners: .Capsule, bg: .Some(ui.Color.from_rgb(0x34363F, 1.0)) })
+    v.stack("choices", ui.Box { w: .Fixed(w), h: .Fixed(42.0), style: track }) { mut v =>
+        v.row("under", ui.Box { h: .Fill, style: shift }) { mut v =>
+            v.rect("pill", ui.Box { w: .Fixed(cell), h: .Fill, style: pill })
+        }
+        v.row("cells", ui.Box { h: .Fill }) { mut v =>
+            for i in 0..4u64 {
+                let mine = i == s.choice
+                let clear = ui.Color.clear()
+                let st = v.style(ui.Style { bg: .Some(clear), hover_bg: .Some(clear), pressed_bg: .Some(clear), corners: .Capsule })
+                v.col_ix(i, ui.Box { w: .Fixed(cell), h: .Fill, align: .Center, justify: .Center, style: st }) { mut v =>
+                    v.on_click(.Visible(i))
+                    v.text("label", CHOICES[i], ink(mut v, 13.5, if mine { SEMI } else { MEDIUM }, if mine { moon() } else { dusk() }))
+                }
+            }
+        }
+    }
+}
+
+/// Someone's device, with a ring round it that says how their transfer is going.
+priv fn badge(mut v: ui.View<Msg>, key: str, name: str, size: f32, t: Option<view Transfer>) {
+    let shape = shape_of(name)
+    let inner = size * 0.8
+    let base = hue(name)
+    let st = v.style(ui.Style { corners: .Circle, bg: .Some(ui.Color.mix_srgb(base, night(), 0.1)) })
+    let level = match t { .Some(t) => t.level(), .None => 0.0 }
+    let shown = v.spring("level-$key", level, ui.motion.REFLOW)
+    let phase: Option<Phase> = match t { .Some(t) => .Some(t.phase), .None => .None }
+    let blind = match t { .Some(t) => t.phase is .Waiting || (t.phase is .Moving && t.total == 0), .None => false }
+    v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        v.canvas("ring", ui.Size { w: size, h: size }) { mut c, now =>
+            let width = std.num.max<f32>(size * 0.045, 3.0)
+            if phase is .Some(p) {
+                let colour = match p { .Done => mint(), .Declined | .Failed => coral(), .Asking => moon(), _ => amber() }
+                if blind { chase(mut c, now, size, width, colour) } else { dial(mut c, size, width, shown, colour) }
+            }
+        }
+        v.col("middle", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("face", ui.Box { w: .Fixed(inner), h: .Fixed(inner), align: .Center, justify: .Center, style: st }) { mut v =>
+                if shape is .Other {
+                    v.text("initials", initials(name), ink(mut v, inner * 0.36, SEMI, ui.Color.from_rgb(0xFFFFFF, 1.0)))
+                } else {
+                    v.canvas("device", ui.Size { w: inner, h: inner }) { mut c, _ => device(mut c, inner, shape) }
+                }
+            }
+        }
+    }
+}
+
+/// `holiday.jpg`, or `holiday.jpg and 3 more`.
+priv fn what(mut v: ui.View<Msg>, t: Transfer, f: ui.Font, w: f32) -> str {
+    if t.count < 2 { return fit(mut v, t.title, f, w, true) }
+    let more = " and ${t.count - 1} more"
+    let room = w - v.measure_text(more, f)
+    "${fit(mut v, t.title, f, room, true)}$more"
+}
+
+/// The line under a name in the list.
+priv fn detail(mut v: ui.View<Msg>, t: Transfer, f: ui.Font, w: f32) -> str {
+    match t.phase {
+        .Asking => {
+            let size = if t.total > 0 { "  ·  ${size_text(t.total)}" } else { "" }
+            let room = w - v.measure_text(size, f)
+            "${what(mut v, t, f, room)}$size"
+        }
+        .Waiting => "Waiting for them to accept"
+        .Moving => {
+            let so_far = if t.total > 0 { "${size_text(std.num.min<u64>(t.done, t.total))} of ${size_text(t.total)}" } else { size_text(t.done) }
+            let left = left_text(t.total.saturating_sub(t.done), t.rate)
+            if left.len() > 0 && t.total > 0 { "$so_far  ·  $left" } else { so_far }
+        }
+        .Done => if t.incoming { what(mut v, t, f, w) } else { "Sent" }
+        .Declined => "Declined"
+        .Failed => fit(mut v, if t.text == "cancelled" { "Cancelled" } else { "Failed: ${t.text}" }, f, w, false)
+    }
+}
+
+const ROW: f32 = 68.0
+const ASK_ROW: f32 = 116.0
+
+priv fn listed(s: State, t: Transfer) -> bool { !s.sending || t.incoming }
+
+/// How high the list wants to be.
+priv fn list_height(s: State) -> f32 {
+    let h: f32 = 0.0
+    for t in s.transfers { if listed(s, t) { h += if t.phase is .Asking { ASK_ROW } else { ROW } } }
+    h
+}
+
+/// Transfers, those that need an answer first.
+priv fn list(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
+    v.scroll("list", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        for asking in [true, false] {
+            for t in s.transfers {
+                if listed(s, t) && (t.phase is .Asking) == asking { entry(mut v, t, w) }
+            }
+        }
+    }
+}
+
+priv fn entry(mut v: ui.View<Msg>, t: Transfer, w: f32) {
+    let f = font(13.0, TEXT)
+    let room = w - 46.0 - 14.0 - if t.phase is .Asking { 0.0 } else if t.phase is .Moving { 96.0 } else { 76.0 }
+    let st = v.style(ui.Style { fade_enter: true, animate: true })
+    let h = if t.phase is .Asking { ASK_ROW } else { ROW }
+    v.col("t-${t.id}", ui.Box { h: .Fixed(h), justify: .Center, gap: 12.0, style: st }) { mut v =>
+        v.row("top", ui.Box { align: .Center, gap: 14.0 }) { mut v =>
+            badge(mut v, "badge", t.peer, 46.0, .Some(t))
+            v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+                v.text("name", fit(mut v, t.peer, font(15.0, SEMI), room, false), ink(mut v, 15.0, SEMI, moon()))
+                v.text("detail", detail(mut v, t, f, room), ink(mut v, 13.0, TEXT, if t.phase is .Declined | .Failed { coral() } else { dusk() }))
+            }
+            if t.phase is .Moving && t.total > 0 {
+                v.text("pct", "${(t.level() * 100.0).to_u64()}%", ink(mut v, 15.0, SEMI, moon()))
+            }
+            if t.phase is .Done && t.incoming {
+                if t.text.len() > 0 { icon(mut v, "link", .Link, .Link(t.id.clone())) } else { icon(mut v, "folder", .Folder, .Folder) }
+            }
+            if t.phase is .Waiting | .Moving { icon(mut v, "stop", .Cross, .Cancel(t.id.clone())) }
+            if !t.busy() { icon(mut v, "hide", .Cross, .Dismiss(t.id.clone())) }
+        }
+        if t.phase is .Asking {
+            v.row("answer", ui.Box { gap: 8.0 }) { mut v =>
+                press(mut v, "decline", "Decline", false, .Fill, 36.0, .Decline(t.id.clone()))
+                press(mut v, "accept", "Accept", true, .Fill, 36.0, .Accept(t.id.clone()))
+            }
+        }
+    }
+}
+
+priv fn heading(s: State) -> (str, str) {
+    if s.lost { return ("Hoot stopped working", "Close the window and open it again.") }
+    if s.sending { return ("Looking nearby", "On the iPhone, set AirDrop to Everyone for 10 Minutes and keep the screen on.") }
+    if s.radio is .Failed { return ("The radio didn't start", s.trouble.clone()) }
+    if !s.on && s.choice > 0 { return ("Waking up", "This takes a moment.") }
+    if !s.on { return ("Hidden", "Nearby devices can't see this computer.") }
+    ("Ready to receive", if s.left > 0 { "Visible to everyone nearby for ${clock_text(s.left)}" } else { "Visible to everyone nearby" })
+}
+
+/// A title and a sentence, centred.
+priv fn words(mut v: ui.View<Msg>, title: str, text: str, w: f32) {
+    let f = font(14.5, TEXT)
+    let rows = wrap(mut v, text, f, std.num.min<f32>(w, 330.0))
+    v.col("words", ui.Box { w: .Fixed(w), align: .Center, gap: 8.0 }) { mut v =>
+        v.text("title", title, ink(mut v, 26.0, DISPLAY, moon()))
+        v.col("text", ui.Box { align: .Center, gap: 3.0 }) { mut v =>
+            for i in 0..rows.len() { v.text("l$i", rows[i], ink(mut v, 14.5, TEXT, dusk())) }
+        }
+    }
+}
+
+/// How many devices go side by side.
+priv fn abreast(n: u64) -> u64 { if n == 1 { 1 } else if n == 2 || n == 4 { 2 } else { 3 } }
+
+priv fn people_height(n: u64) -> f32 { ((n + abreast(n) - 1) / abreast(n)).to_f32() * 154.0 }
+
+/// Everyone who could get the files. A click sends; another, while it's going, stops it.
+priv fn people(s: State, mut v: ui.View<Msg>, w: f32) {
+    let per = abreast(s.devices.len())
+    let cell = std.num.min<f32>(w / 3.0, 132.0)
+    let name_font = font(13.5, MEDIUM)
+    let row: u64 = 0
+    while row * per < s.devices.len() {
+        v.row_ix(row, ui.Box { justify: .Center }) { mut v =>
+            for i in row * per..std.num.min<u64>(row * per + per, s.devices.len()) {
+                let d = s.devices[i].id.clone()
+                let name = s.devices[i].name.clone()
+                let at = s.sent_to(d)
+                let st = v.style(ui.Style {
+                    radius: 22.0, fade_enter: true, pad: ui.Insets.xy(4.0, 12.0)
+                    bg: .Some(ui.Color.clear()), hover_bg: .Some(panel()), pressed_bg: .Some(raised())
+                })
+                let said = if at is .Some(n) {
+                    let t = s.transfers[n]
+                    match t.phase {
+                        .Moving => if t.total > 0 { ("${(t.level() * 100.0).to_u64()}%", amber()) } else { ("Sending", amber()) }
+                        .Done => ("Sent", mint())
+                        .Declined => ("Declined", coral())
+                        .Failed => ("Failed", coral())
+                        _ => ("Waiting", dusk())
+                    }
+                } else { ("", dusk()) }
+                let msg: Msg = if at is .Some(n) && s.transfers[n].busy() { .Cancel(s.transfers[n].id.clone()) } else { .SendTo(d.clone()) }
+                v.col("d-$d", ui.Box { w: .Fixed(cell), align: .Center, gap: 8.0, style: st }) { mut v =>
+                    v.on_click(move msg)
+                    if at is .Some(n) { badge(mut v, "badge", name, 84.0, .Some(s.transfers[n])) } else { badge(mut v, "badge", name, 84.0, .None) }
+                    v.col("text", ui.Box { align: .Center, gap: 2.0 }) { mut v =>
+                        v.text("name", fit(mut v, name, name_font, cell - 12.0, false), ink(mut v, 13.5, MEDIUM, moon()))
+                        v.text("said", if said.0.len() > 0 { said.0.clone() } else { " " }, ink(mut v, 12.5, MEDIUM, said.1))
+                    }
+                }
+            }
+        }
+        row += 1
+    }
+}
+
+/// The picked files in one line, which opens the list of them.
+priv fn files_bar(s: State, mut v: ui.View<Msg>, w: f32) {
+    let st = v.style(ui.Style {
+        radius: 18.0, corners: .Squircle, pad: ui.Insets { left: 12.0, top: 0.0, right: 16.0, bottom: 0.0 }
+        bg: .Some(panel()), hover_bg: .Some(lit(panel(), 0.03)), pressed_bg: .Some(raised())
+    })
+    v.row("files", ui.Box { w: .Fixed(w), h: .Fixed(62.0), align: .Center, gap: 12.0, style: st }) { mut v =>
+        v.on_click(.Sheet(true))
+        if s.files.len() > 0 {
+            tile(mut v, s.files[0].name)
+            let f = font(14.5, SEMI)
+            let title = if s.files.len() == 1 { fit(mut v, s.files[0].name, f, w - 130.0, true) } else { files_text(s.files.len()) }
+            v.col("text", ui.Box { gap: 2.0 }) { mut v =>
+                v.text("title", title, ink(mut v, 14.5, SEMI, moon()))
+                v.text("size", size_text(s.bytes()), ink(mut v, 12.5, TEXT, dusk()))
+            }
+        }
+        v.canvas("up", ui.Size { w: 16.0, h: 16.0 }) { mut c, _ => glyph(mut c, 16.0, .Up, dusk()) }
+    }
+}
+
+/// A little page with the file's kind on it.
+priv fn tile(mut v: ui.View<Msg>, name: str) {
+    let st = v.style(ui.Style { radius: 10.0, corners: .Squircle, bg: .Some(raised()) })
+    let kind = ending(name)
+    v.col("tile", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.text("kind", if kind.len() > 0 { kind } else { "FILE" }, ink(mut v, 10.5, SEMI, dusk()))
+    }
+}
+
+/// The list of files, over the rest of the window. `up` is how far it has come, from 0 to 1.
+priv fn sheet(s: State, mut v: ui.View<Msg>, w: f32, up: f32) {
+    let vp = v.vp()
+    let rows = s.files.len().to_f32() * 60.0
+    let h = std.num.min<f32>(rows + 158.0, vp.h * 0.8)
+    let wide = std.num.min<f32>(vp.w, 480.0)
+    let inner = wide - 40.0
+    let layer = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.55 * up)) })
+    let card = v.style(ui.Style {
+        bg: .Some(panel()), radii: .Some(ui.CornerRadii.new(24.0, 24.0, 0.0, 0.0)), clip_children: true
+        pad: ui.Insets { left: 20.0, top: 20.0, right: 20.0, bottom: 20.0 }
+    })
+    let _ = w
+    v.stack("sheet", ui.Box { h: .Fill, style: layer }) { mut v =>
+        v.rect("behind", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        v.on_click(.Sheet(false))
+        v.col("place", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            v.spacer("above", .Fixed(1.0), .Fixed(std.num.max<f32>(vp.h - h * up, 0.0)))
+            v.col("card", ui.Box { w: .Fixed(wide), h: .Fixed(h), gap: 12.0, style: card }) { mut v =>
+                // A click between things isn't one on what's behind.
+                v.on_click(.Nothing)
+                v.key(ui.KeyIn.Escape, ui.Mods {}, .Sheet(false))
+                v.row("head", ui.Box { h: .Fixed(32.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.row("title", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("n", files_text(s.files.len()), ink(mut v, 18.0, DISPLAY, moon()))
+                        v.text("size", size_text(s.bytes()), ink(mut v, 13.5, TEXT, dusk()))
+                    }
+                    icon(mut v, "close", .Cross, .Sheet(false))
+                }
+                v.scroll("files", ui.Box { h: .Fill }) { mut v =>
+                    for file in s.files { file_row(mut v, file, inner) }
+                }
+                v.row("buttons", ui.Box { gap: 10.0 }) { mut v =>
+                    press(mut v, "add", "Add files", false, .Fill, 48.0, .Pick)
+                    press(mut v, "done", "Done", true, .Fill, 48.0, .Sheet(false))
+                }
+            }
+        }
+    }
+}
+
+priv fn file_row(mut v: ui.View<Msg>, file: File, w: f32) {
+    let st = v.style(ui.Style {
+        radius: 12.0, pad: ui.Insets { left: 6.0, top: 0.0, right: 6.0, bottom: 0.0 }
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.from_rgb(0x212329, 1.0)), pressed_bg: .Some(raised())
+    })
+    let name = font(14.5, MEDIUM)
+    let small = font(12.5, TEXT)
+    v.row("f-${file.id}", ui.Box { h: .Fixed(60.0), align: .Center, gap: 12.0, style: st }) { mut v =>
+        v.on_click(.Open(file.id))
+        tile(mut v, file.name)
+        v.col("text", ui.Box { gap: 2.0 }) { mut v =>
+            v.text("name", fit(mut v, file.name, name, w - 112.0, true), ink(mut v, 14.5, MEDIUM, moon()))
+            v.text("where", fit(mut v, "${size_text(file.size)}  ·  ${file.folder}", small, w - 112.0, false), ink(mut v, 12.5, TEXT, dusk()))
+        }
+        icon(mut v, "remove", .Cross, .Remove(file.id))
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let vp = v.vp()
+    let w = std.num.min<f32>(vp.w - 48.0, 400.0)
+
+    // These run on across changes of page, so they're asked for on all of them.
+    let awake = (s.on || s.sending) && !s.lost
+    let open = v.spring("open", if awake { 1.0 } else { 0.0 }, ui.motion.DRIFT)
+    let up = v.spring("sheet-up", if s.sheet { 1.0 } else { 0.0 }, ui.motion.GLIDE)
+    let all = s.overall()
+    let whole = v.spring("whole", all ?? 0.0, ui.motion.REFLOW)
+
+    let wants = list_height(s)
+    let foot: f32 = if s.sending { 62.0 + 10.0 + 50.0 } else { 42.0 + 12.0 + 50.0 }
+    let room = vp.h - 24.0 - 24.0 - 26.0 - foot
+    let list_h = std.num.min<f32>(wants, room * 0.6)
+    let live = s.focused && !s.sheet
+
+    let root = v.style(ui.Style { bg: .Some(night()) })
+    let page = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 24.0, right: 0.0, bottom: 26.0 } })
+    let dot = v.style(ui.Style { corners: .Circle, bg: .Some(if s.radio is .Failed || s.lost { coral() } else if s.on { mint() } else { ui.Color.from_rgb(0x4A4D57, 1.0) }) })
+
+    v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.col("page", ui.Box { h: .Fill, align: .Center, style: page }) { mut v =>
+            v.row("bar", ui.Box { w: .Fixed(w), h: .Fixed(24.0), align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+                v.rect("dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: dot })
+                v.text("me", fit(mut v, s.name, font(13.5, MEDIUM), w - 40.0, false), ink(mut v, 13.5, MEDIUM, dusk()))
+            }
+            v.space()
+            if s.sending && s.devices.len() > 0 {
+                v.text("to", "Tap to send", ink(mut v, 26.0, DISPLAY, moon()))
+                v.spacer("under", .Fixed(1.0), .Fixed(18.0))
+                v.scroll("people", ui.Box { w: .Fixed(w), h: .Fixed(std.num.min<f32>(people_height(s.devices.len()), room - list_h - 80.0)) }) { mut v =>
+                    people(s, mut v, w)
+                }
+            } else {
+                let size = std.num.max<f32>(120.0, std.num.min<f32>(if list_h > 0.0 { 190.0 } else { 300.0 }, room - if list_h > 0.0 { list_h + 60.0 } else { 130.0 }))
+                v.canvas("owl", ui.Size { w: size, h: size }) { mut c, t =>
+                    let small = list_h > 0.0
+                    if all is .Some(_) {
+                        dial(mut c, size, 5.0, whole, amber())
+                    } else {
+                        waves(mut c, t, size, if live { open } else { 0.0 })
+                    }
+                    owl(mut c, size / 2.0, size / 2.0 + size * 0.02, size / if small { 205.0 } else { 235.0 }, if live { open * blink(t) } else { open })
+                }
+                if list_h == 0.0 {
+                    let (title, text) = heading(s)
+                    v.spacer("under", .Fixed(1.0), .Fixed(18.0))
+                    words(mut v, title, text, w)
+                }
+            }
+            v.space()
+            if list_h > 0.0 { list(s, mut v, w, list_h) }
+            if s.notice.len() > 0 {
+                v.text("notice", fit(mut v, s.notice, font(13.0, MEDIUM), w, false), ink(mut v, 13.0, MEDIUM, coral()))
+            }
+            v.spacer("gap", .Fixed(1.0), .Fixed(16.0))
+            if !s.lost {
+                if s.sending {
+                    files_bar(s, mut v, w)
+                    v.spacer("between", .Fixed(1.0), .Fixed(10.0))
+                    let began = !s.transfers.is_empty() && s.transfers.any({ t => !t.incoming })
+                    v.row("leave", ui.Box { w: .Fixed(w) }) { mut v => press(mut v, "done", if began { "Done" } else { "Cancel" }, began, .Fill, 50.0, .Leave) }
+                    if !s.sheet { v.key(ui.KeyIn.Escape, ui.Mods {}, .Leave) }
+                } else {
+                    choices(s, mut v, w)
+                    v.spacer("between", .Fixed(1.0), .Fixed(12.0))
+                    v.row("send", ui.Box { w: .Fixed(w) }) { mut v => press(mut v, "pick", "Send files", true, .Fill, 50.0, .Pick) }
+                    v.key(ui.KeyIn.Char { ch: 'o' }, ui.Mods { cmd: true }, .Pick)
+                }
+            }
+        }
+        if up > 0.004 { sheet(s, mut v, w, up) }
+    }
+}

@@ -18,6 +18,8 @@ pub enum TxRate {
     Legacy(u8),
     /// An HT MCS on 20 MHz.
     Ht { mcs: u8, sgi: bool },
+    /// An HT MCS on 40 MHz, with the long guard interval.
+    Ht40 { mcs: u8 },
 }
 
 impl TxRate {
@@ -25,8 +27,12 @@ impl TxRate {
     pub const BASIC: TxRate = TxRate::Legacy(24);
 
     /// Parses a rate: `12` (Mbit/s, one of 6, 9, 12, 18, 24, 36, 48,
-    /// 54), `mcs7` or `mcs7-sgi` (MCS 0–15).
+    /// 54), `mcs7`, `mcs7-sgi` or, on 40 MHz, `mcs7-40` (MCS 0–15).
     pub fn parse(s: &str) -> Option<TxRate> {
+        if let Some(n) = s.strip_prefix("mcs").and_then(|r| r.strip_suffix("-40")) {
+            let mcs: u8 = n.parse().ok()?;
+            return (mcs <= 15 && !n.starts_with('+')).then_some(TxRate::Ht40 { mcs });
+        }
         if let Some(rest) = s.strip_prefix("mcs") {
             let (n, sgi) = match rest.strip_suffix("-sgi") {
                 Some(n) => (n, true),
@@ -52,9 +58,39 @@ impl TxRate {
                 }
             }
             (TxRate::Ht { .. }, _) => TxRate::BASIC,
+            (TxRate::Ht40 { mcs }, Some(ht)) if ht.width40() => {
+                // A peer with one antenna gets the same modulation on one
+                // stream.
+                let mcs = if ht.rx_mcs & (1 << mcs) != 0 {
+                    mcs
+                } else {
+                    mcs & 7
+                };
+                TxRate::Ht40 { mcs }
+            }
+            (TxRate::Ht40 { mcs }, _) => TxRate::Ht {
+                mcs: mcs & 7,
+                sgi: false,
+            }
+            .for_peer(peer),
+        }
+    }
+
+    /// The rate to use towards a peer heard at `rssi`: the densest
+    /// modulation needs a strong signal, and nothing here steps down when
+    /// frames are lost.
+    pub fn at(self, rssi: Option<i8>) -> TxRate {
+        match self {
+            TxRate::Ht40 { mcs } if mcs & 7 > 4 && rssi.is_none_or(|r| r < STRONG_DBM) => {
+                TxRate::Ht40 { mcs: mcs & 8 | 4 }
+            }
+            _ => self,
         }
     }
 }
+
+/// From this signal on, 64-QAM on 40 MHz is safe with some to spare.
+const STRONG_DBM: i8 = -55;
 
 impl fmt::Display for TxRate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -69,6 +105,7 @@ impl fmt::Display for TxRate {
                     Ok(())
                 }
             }
+            TxRate::Ht40 { mcs } => write!(f, "HT MCS {mcs}, 40 MHz"),
         }
     }
 }
@@ -92,6 +129,31 @@ mod tests {
         for bad in ["", "11", "mcs", "mcs16", "mcs7-lgi", "mcs+7", "-12"] {
             assert_eq!(TxRate::parse(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn ht40_steps_down_to_what_the_peer_takes() {
+        let fast = TxRate::parse("mcs15-40").unwrap();
+        assert_eq!(fast, TxRate::Ht40 { mcs: 15 });
+        assert_eq!(TxRate::parse("mcs16-40"), None);
+        let two = HtCapabilities::TWO_STREAMS_40;
+        assert_eq!(fast.for_peer(Some(&two)), fast);
+        let one = HtCapabilities {
+            rx_mcs: 0xff,
+            ..two
+        };
+        assert_eq!(fast.for_peer(Some(&one)), TxRate::Ht40 { mcs: 7 });
+        let narrow = HtCapabilities::TWO_STREAMS;
+        assert!(two.width40() && !narrow.width40());
+        assert_eq!(
+            fast.for_peer(Some(&narrow)),
+            TxRate::Ht { mcs: 7, sgi: false }
+        );
+        assert_eq!(fast.for_peer(None), TxRate::BASIC);
+        assert_eq!(fast.at(Some(-40)), fast);
+        assert_eq!(fast.at(Some(-60)), TxRate::Ht40 { mcs: 12 });
+        assert_eq!(fast.at(None), TxRate::Ht40 { mcs: 12 });
+        assert_eq!(TxRate::BASIC.at(None), TxRate::BASIC);
     }
 
     #[test]

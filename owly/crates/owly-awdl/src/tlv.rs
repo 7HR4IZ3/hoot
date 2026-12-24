@@ -185,6 +185,20 @@ impl HtCapabilities {
         rx_mcs: 0xff,
     };
 
+    /// Two spatial streams on 20 MHz only, with its short guard interval.
+    /// ([`HtCapabilities::ONE_STREAM`], which is legacy's, claims 40 MHz.)
+    pub const TWO_STREAMS: HtCapabilities = HtCapabilities {
+        capabilities: 0x11ac,
+        ampdu_params: 0x1b,
+        rx_mcs: 0xffff,
+    };
+
+    /// Two spatial streams on 40 MHz too, short guard interval on both.
+    pub const TWO_STREAMS_40: HtCapabilities = HtCapabilities {
+        capabilities: 0x11ac | 0x0042,
+        ..HtCapabilities::TWO_STREAMS
+    };
+
     /// The mask may be longer than one byte; bits past MCS 31 are
     /// dropped.
     pub fn parse(value: &[u8]) -> Result<HtCapabilities, Error> {
@@ -219,6 +233,11 @@ impl HtCapabilities {
     /// Short guard interval at 20 MHz.
     pub fn sgi20(&self) -> bool {
         self.capabilities & 0x0020 != 0
+    }
+
+    /// 40 MHz channels.
+    pub fn width40(&self) -> bool {
+        self.capabilities & 0x0002 != 0
     }
 }
 
@@ -352,6 +371,8 @@ pub struct Own<'a> {
     pub sequence: &'a Sequence,
     pub election: &'a crate::election::Election,
     pub ht: Option<HtCapabilities>,
+    /// Announce [`VHT_80`].
+    pub vht: bool,
 }
 
 fn tlv(out: &mut Vec<u8>, kind: u8, value: impl FnOnce(&mut Vec<u8>)) {
@@ -446,7 +467,22 @@ pub fn put_ht_capabilities(out: &mut Vec<u8>, ht: &HtCapabilities) {
         v.le16(ht.capabilities);
         v.u8(ht.ampdu_params);
         v.u8(ht.rx_mcs as u8);
-        v.le16(0);
+        v.u8((ht.rx_mcs >> 8) as u8);
+        v.u8(0);
+    });
+}
+
+/// The VHT Capabilities element of a radio with two streams on 80 MHz, as
+/// 802.11 lays it out: LDPC and the short guard interval received, A-MPDUs
+/// up to 1 MiB, MCS 0-9 on both streams each way, no beamforming.
+pub const VHT_80: [u8; 12] = [0x30, 0x00, 0x80, 0x03, 0xfa, 0xff, 0, 0, 0xfa, 0xff, 0, 0];
+
+/// The 802.11 container TLV with that element, as an iPhone sends its own.
+pub fn put_vht_capabilities(out: &mut Vec<u8>) {
+    tlv(out, kind::IEEE80211_CONTAINER, |v| {
+        v.u8(191);
+        v.u8(VHT_80.len() as u8);
+        v.extend_from_slice(&VHT_80);
     });
 }
 
@@ -499,6 +535,9 @@ pub fn put_all(out: &mut Vec<u8>, own: &Own, mif: bool) {
     if let Some(ht) = &own.ht {
         put_ht_capabilities(out, ht);
     }
+    if own.vht {
+        put_vht_capabilities(out);
+    }
     if mif {
         put_arpa(out, own.name);
     }
@@ -533,6 +572,7 @@ mod tests {
             sequence: &seq,
             election: &e,
             ht: Some(HtCapabilities::ONE_STREAM),
+            vht: false,
         };
         let mut out = Vec::new();
         put_all(&mut out, &own, mif);

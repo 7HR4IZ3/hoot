@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_rustls::TlsAcceptor;
@@ -30,6 +30,8 @@ const MAX_PER_PEER: usize = 4;
 /// 1 KiB/s, or it's ended: a trickle would otherwise hold it open for good.
 const MIN_UPLOAD_BYTES: u64 = 32 << 10;
 const RATE_WINDOW: Duration = Duration::from_secs(30);
+/// How often an upload reports its progress.
+const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -60,9 +62,27 @@ pub struct Request {
     pub peer: SocketAddrV6,
     pub ask: AskRequest,
     reply: oneshot::Sender<Answer>,
+    cancel: Arc<Notify>,
+}
+
+/// Ends an accepted transfer from the receiving side.
+#[derive(Debug, Clone)]
+pub struct Cancel(Arc<Notify>);
+
+impl Cancel {
+    /// The transfer then ends with [`ReceiverEvent::Failed`], and nothing
+    /// of it is kept.
+    pub fn cancel(&self) {
+        self.0.notify_one();
+    }
 }
 
 impl Request {
+    /// A handle that outlives the answer, to stop the transfer with.
+    pub fn canceller(&self) -> Cancel {
+        Cancel(self.cancel.clone())
+    }
+
     pub fn accept(self) {
         let _ = self.reply.send(Answer::Accept);
     }
@@ -83,6 +103,12 @@ pub enum ReceiverEvent {
     /// The sender left, or the prompt timed out, before an answer.
     Withdrawn {
         id: u64,
+    },
+    /// Extracted bytes of an accepted upload so far, at most every
+    /// `PROGRESS_EVERY`.
+    Progress {
+        id: u64,
+        bytes: u64,
     },
     Urls {
         id: u64,
@@ -282,6 +308,25 @@ struct Task {
 
 impl Task {
     async fn run(self, stream: TcpStream, held: &Held) -> io::Result<()> {
+        // An accepted transfer whose outcome nobody has been told yet.
+        let mut accepted = None;
+        let result = self.serve(stream, held, &mut accepted).await;
+        if let Some(id) = accepted {
+            let reason = match &result {
+                Err(e) => e.to_string(),
+                Ok(()) => "the sender left before sending".into(),
+            };
+            let _ = self.events.send(ReceiverEvent::Failed { id, reason }).await;
+        }
+        result
+    }
+
+    async fn serve(
+        &self,
+        stream: TcpStream,
+        held: &Held,
+        accepted: &mut Option<u64>,
+    ) -> io::Result<()> {
         stream.set_nodelay(true)?;
         let mut tls = timeout(HANDSHAKE_TIMEOUT, self.acceptor.accept(stream))
             .await
@@ -295,6 +340,9 @@ impl Task {
         let mut staging: Option<Staging> = None;
         let mut id = 0;
         let mut eof = false;
+        let mut cancel = Arc::new(Notify::new());
+        // Extracted bytes of the upload, and when they were last reported.
+        let mut extracted = (0u64, Instant::now());
         // Upload bytes in the current rate window, and when it ends.
         let mut window = (0u64, Instant::now() + RATE_WINDOW);
         loop {
@@ -338,11 +386,13 @@ impl Task {
                         held.update(|s| s.busy = true);
                         let (reply, rx) = oneshot::channel();
                         answer = Some(rx);
+                        cancel = Arc::new(Notify::new());
                         let request = Request {
                             id,
                             peer: self.peer,
                             ask,
                             reply,
+                            cancel: cancel.clone(),
                         };
                         // Nobody listening, or too busy: the prompt goes
                         // unanswered and times out as a decline.
@@ -354,36 +404,49 @@ impl Task {
                         let _ = self.events.try_send(ReceiverEvent::Withdrawn { id });
                     }
                     Event::Urls(urls) => {
+                        *accepted = None;
                         let _ = self.events.send(ReceiverEvent::Urls { id, urls }).await;
                     }
                     Event::UploadStarted => match Staging::new(&self.options.destination).await {
                         Ok(s) => {
                             staging = Some(s);
+                            extracted = (0, Instant::now());
                             window = (0, Instant::now() + RATE_WINDOW);
                         }
-                        Err(e) => return self.fail(&mut tls, id, e).await,
+                        Err(e) => return self.fail(&mut tls, id, accepted, e).await,
                     },
                     Event::CreateDir(path) => {
                         if let Err(e) = staging.as_mut().unwrap().create_dir(&path).await {
-                            return self.fail(&mut tls, id, e).await;
+                            return self.fail(&mut tls, id, accepted, e).await;
                         }
                     }
                     Event::CreateFile(path) => {
                         if let Err(e) = staging.as_mut().unwrap().create_file(&path).await {
-                            return self.fail(&mut tls, id, e).await;
+                            return self.fail(&mut tls, id, accepted, e).await;
                         }
                     }
                     Event::Data(data) => {
                         if let Err(e) = staging.as_mut().unwrap().write(&data).await {
-                            return self.fail(&mut tls, id, e).await;
+                            return self.fail(&mut tls, id, accepted, e).await;
+                        }
+                        extracted.0 += data.len() as u64;
+                        if extracted.1.elapsed() >= PROGRESS_EVERY {
+                            extracted.1 = Instant::now();
+                            // Dropped when the frontend is behind: another
+                            // follows.
+                            let _ = self.events.try_send(ReceiverEvent::Progress {
+                                id,
+                                bytes: extracted.0,
+                            });
                         }
                     }
                     Event::EndFile => {
                         if let Err(e) = staging.as_mut().unwrap().end_file().await {
-                            return self.fail(&mut tls, id, e).await;
+                            return self.fail(&mut tls, id, accepted, e).await;
                         }
                     }
                     Event::UploadComplete => {
+                        *accepted = None;
                         held.update(|s| s.busy = false);
                         let result = staging.take().unwrap().finish().await;
                         conn.finish_upload(result.as_ref().map(|_| ()).map_err(|e| e.to_string()));
@@ -399,6 +462,7 @@ impl Task {
                     Event::UploadFailed(reason) => {
                         // Dropping staging removes it and everything in it.
                         staging = None;
+                        *accepted = None;
                         held.update(|s| s.busy = false);
                         let _ = self.events.send(ReceiverEvent::Failed { id, reason }).await;
                     }
@@ -428,7 +492,7 @@ impl Task {
                                 if now >= window.1 {
                                     if window.0 < MIN_UPLOAD_BYTES {
                                         let e = io::Error::new(io::ErrorKind::TimedOut, "upload too slow");
-                                        return self.fail(&mut tls, id, e).await;
+                                        return self.fail(&mut tls, id, accepted, e).await;
                                     }
                                     window = (0, now + RATE_WINDOW);
                                 }
@@ -441,7 +505,7 @@ impl Task {
                             if prompting {
                                 let _ = self.events.try_send(ReceiverEvent::Withdrawn { id });
                             }
-                            if staging.is_some() {
+                            if staging.is_some() && accepted.take().is_some() {
                                 let _ = self.events.send(ReceiverEvent::Failed { id, reason: e.to_string() }).await;
                             }
                             return Err(e);
@@ -456,6 +520,10 @@ impl Task {
                     }
                     conn.timeout();
                 }
+                () = cancel.notified(), if accepted.is_some() => {
+                    let e = io::Error::new(io::ErrorKind::Interrupted, "cancelled");
+                    return self.fail(&mut tls, id, accepted, e).await;
+                }
                 () = sleep_until(idle), if !prompting && timer.is_none() => {
                     return Err(io::ErrorKind::TimedOut.into());
                 }
@@ -465,6 +533,8 @@ impl Task {
                     let reply = reply.unwrap_or(Answer::Decline);
                     if reply == Answer::Decline {
                         held.update(|s| s.busy = false);
+                    } else {
+                        *accepted = Some(id);
                     }
                     conn.answer(reply);
                     // The prompt's time doesn't count: the sender gets the
@@ -479,8 +549,11 @@ impl Task {
         &self,
         tls: &mut S,
         id: u64,
+        accepted: &mut Option<u64>,
         e: io::Error,
     ) -> io::Result<()> {
+        // Told here, so not again when the connection ends.
+        *accepted = None;
         let _ = tls
             .write_all(&crate::proto::http::response(
                 500,

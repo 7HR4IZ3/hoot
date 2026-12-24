@@ -32,7 +32,7 @@ use std::process::Child;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::radio::{Backend, Capabilities, Error, Link, LinkState, PeerInfo};
+use crate::radio::{Backend, Capabilities, Error, Link, LinkState, MacAddr, PeerInfo};
 
 use crate::config::{CONFIG, Config};
 use crate::journal::Journal;
@@ -264,6 +264,7 @@ impl Injection {
             prepared.hostapd,
             prepared.rejoin,
             prepared.beside,
+            prepared.stations.map(|wide| (wide, peers.clone())),
             node.failed(),
             stopped,
             state_tx,
@@ -346,6 +347,41 @@ impl Backend for Injection {
     }
 }
 
+/// The peers that are stations of the hidden AP, by their association IDs.
+#[derive(Default)]
+struct Stations(std::collections::BTreeMap<u16, MacAddr>);
+
+impl Stations {
+    /// Most at a time: a chip's table is small, and shared with Wi-Fi.
+    const MAX: u16 = 16;
+
+    fn update(&mut self, ops: &dyn Ops, peers: &[MacAddr], wide: bool) {
+        self.0.retain(|_, mac| {
+            let stays = peers.contains(mac);
+            if !stays && let Err(e) = ops.del_station(AP, *mac) {
+                tracing::debug!("station {mac} wasn't removed: {e}");
+            }
+            stays
+        });
+        for mac in peers {
+            if self.0.values().any(|m| m == mac) {
+                continue;
+            }
+            let Some(aid) = (1..=Self::MAX).find(|a| !self.0.contains_key(a)) else {
+                return;
+            };
+            match ops.add_station(AP, *mac, aid, wide) {
+                Ok(()) => {
+                    tracing::info!("{mac} is a station of {AP}");
+                    self.0.insert(aid, *mac);
+                }
+                // It works without, only slowly.
+                Err(e) => tracing::warn!("couldn't make {mac} a station of {AP}: {e}"),
+            }
+        }
+    }
+}
+
 /// Watches AWDL, the monitor interface, hostapd and a concurrent session's
 /// station until told to stop, and reports the first of them to fail as the
 /// link lost; `awdl0` lasts as long as AWDL does. Hands hostapd back, for
@@ -355,6 +391,7 @@ async fn supervise(
     mut hostapd: Option<Child>,
     rejoin: Option<(String, u32, Duration)>,
     beside: Option<Beside>,
+    stations: Option<(bool, watch::Receiver<Vec<PeerInfo>>)>,
     mut failed: watch::Receiver<Option<String>>,
     mut stopped: watch::Receiver<bool>,
     state: watch::Sender<LinkState>,
@@ -366,6 +403,8 @@ async fn supervise(
         t
     });
     let mut unanswered = 0;
+    let (wide, mut peers) = stations.unzip();
+    let mut known = Stations::default();
     let lost = |why: String| {
         tracing::warn!("link lost: {why}");
         state.send_if_modified(|s| {
@@ -383,6 +422,26 @@ async fn supervise(
                 if let Some(why) = failed.borrow_and_update().clone() {
                     lost(why);
                 }
+            }
+            Some(Ok(())) = async {
+                match peers.as_mut() {
+                    Some(p) => Some(p.changed().await),
+                    None => std::future::pending().await,
+                }
+            } => {
+                let now: Vec<MacAddr> = peers
+                    .as_mut()
+                    .map(|p| p.borrow_and_update().iter().map(|p| p.mac).collect())
+                    .unwrap_or_default();
+                let ops = ops.clone();
+                let wide = wide == Some(true);
+                let mut was = std::mem::take(&mut known);
+                known = tokio::task::spawn_blocking(move || {
+                    was.update(&*ops, &now, wide);
+                    was
+                })
+                .await
+                .unwrap_or_default();
             }
             _ = async {
                 match rejoin_tick.as_mut() {

@@ -17,6 +17,7 @@
 
 mod airdrop;
 mod bluez;
+mod bridge;
 mod capture;
 mod doctor;
 mod json;
@@ -54,6 +55,9 @@ enum Command {
     Send(airdrop::SendArgs),
     /// List the receivers that answer /Discover.
     Browse(airdrop::BrowseArgs),
+    /// Run the radio, receiver and sender for a desktop app, over JSON Lines
+    /// on stdin and stdout.
+    Bridge(bridge::Args),
     /// Test this computer's Wi-Fi card with an iPhone, and write a report.
     TestCard(test_card::Args),
     /// Record an AWDL session with a phone for tests/captures (root).
@@ -100,6 +104,7 @@ fn main() -> ExitCode {
             Command::Receive(args) => airdrop::receive(bus, args).await,
             Command::Send(args) => airdrop::send(bus, args).await,
             Command::Browse(args) => airdrop::browse(bus, args).await,
+            Command::Bridge(args) => bridge::run(bus, args).await,
             Command::TestCard(args) => test_card::run(bus, args).await,
             Command::Capture(args) => capture::run(args).await,
         }

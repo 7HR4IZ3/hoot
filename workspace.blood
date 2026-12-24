@@ -1,0 +1,7 @@
+/// `pkg` is Blood's own `ui`, unchanged from v0.0.22 but for its tests, which are left out. It's
+/// here because a fetched package may only use graphics headers from system folders, and
+/// wgpu-native is in `~/.local`.
+Workspace {
+    toolchain: "0.0.22"
+    members: ["app", "pkg/abi", "pkg/ui", "pkg/ui/app", "pkg/ui/authority", "pkg/ui/doc", "pkg/ui/handoff", "pkg/ui/render_plan", "pkg/ui/tokens"]
+}

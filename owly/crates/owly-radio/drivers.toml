@@ -24,6 +24,13 @@
 #                force a reconnect after deleting the monitor interface, for
 #                drivers whose station stops receiving after that (default
 #                false)
+#   exclusive_offline
+#                shared mode: with Wi-Fi not connected, run exclusive mode
+#                instead of refusing (default false)
+#   ap_stations  exclusive mode with a hidden AP: make each peer a station of
+#                it, on 80 MHz where that starts, and accept its Block Ack
+#                session. Without an entry for the peer, rtw89 lets frames to
+#                it out 17 at a time every 140 ms or so (default false)
 #   mt76_pm_off  turn mt76 runtime power management off for the session
 #                (default false)
 #   channels     exclusive and active-monitor modes: the social channels to
@@ -191,6 +198,8 @@ notes = "Realtek RTL8852AE (ThinkPad P14s Gen 2a, 10ec:8852, kernel 7.0). Both d
 [drivers.rtw89_8852be]
 status = "tested"
 mode = "shared"
+exclusive_offline = true
+ap_stations = true
 notes = "Realtek RTL8852BE (ASUS PRIME B550M-A WIFI II, 10ec:b852, kernel 7.2.9). Injects while associated; both directions on channel 44. Wi-Fi stayed up during the session and for the five minutes watched after teardown, without a forced reconnect."
 
 [drivers.rtw89_8852ce]

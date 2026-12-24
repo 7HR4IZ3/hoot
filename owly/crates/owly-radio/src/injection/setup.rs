@@ -9,7 +9,8 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use owly_awdl::{Channel, Presence, RadioConstraints};
+use owly_awdl::tlv::HtCapabilities;
+use owly_awdl::{Channel, Presence, RadioConstraints, TxRate};
 
 use crate::radio::{Announce, Error, MacAddr};
 
@@ -37,6 +38,8 @@ pub(crate) struct Prepared {
     pub rejoin: Option<(String, u32, Duration)>,
     /// The station a concurrent session runs beside.
     pub beside: Option<Beside>,
+    /// Make peers stations of the hidden AP: whether it's 80 MHz wide.
+    pub stations: Option<bool>,
 }
 
 /// The connected station a concurrent session runs beside, and its AP's
@@ -264,6 +267,7 @@ impl Setup<'_> {
 
         let mut hostapd = None;
         let mut rejoin = None;
+        let mut stations = None;
         let freq = if mode == Mode::ActiveMonitor {
             self.active_monitor(sta_mac, &freqs)?
         } else {
@@ -276,8 +280,9 @@ impl Setup<'_> {
                     .map(|s| (cell, freq, Duration::from_secs(s)));
                 freq
             } else {
-                let (freq, child) = self.ap_cell(sta_mac, &freqs)?;
+                let (freq, wide, child) = self.ap_cell(sta_mac, &freqs)?;
                 hostapd = Some(child);
+                stations = self.station.quirk.ap_stations.then_some(wide);
                 freq
             };
             self.monitor(Kind::Monitor { active: false }, sta_mac)?;
@@ -297,6 +302,28 @@ impl Setup<'_> {
         };
         let mut prepared = self.finish(mode, radio, sta_mac, Announce::FIXED, hostapd);
         prepared.rejoin = rejoin;
+        prepared.stations = stations;
+        if let Some(wide) = stations {
+            // The chip has an entry for each peer: it ACKs and retries, and
+            // answers the peer's A-MPDUs.
+            let quirk = &self.station.quirk;
+            let awdl = &mut prepared.awdl;
+            awdl.accept_addba = self.settings.aggregation.unwrap_or(true);
+            awdl.no_ack = quirk.tx_noack.unwrap_or(false);
+            awdl.vht = wide;
+            awdl.ht = if wide {
+                HtCapabilities::TWO_STREAMS_40
+            } else {
+                HtCapabilities::TWO_STREAMS
+            };
+            if self.settings.tx_rate.is_none() && quirk.tx_rate.is_none() {
+                awdl.rate = if wide {
+                    TxRate::Ht40 { mcs: 15 }
+                } else {
+                    TxRate::Ht { mcs: 7, sgi: false }
+                };
+            }
+        }
         Ok(prepared)
     }
 
@@ -342,6 +369,7 @@ impl Setup<'_> {
             hostapd,
             rejoin: None,
             beside: None,
+            stations: None,
         }
     }
 
@@ -501,7 +529,7 @@ impl Setup<'_> {
     /// MAC, run by hostapd. It beacons every 1000 TU rather than the cell's
     /// 10000: the RTL8852BU's driver holds starting and stopping an AP for
     /// its beacons, so 10 s beacons made a start take 21.6 s and a stop 15 s.
-    fn ap_cell(&mut self, mac: MacAddr, freqs: &[u32]) -> Result<(u32, Child), Error> {
+    fn ap_cell(&mut self, mac: MacAddr, freqs: &[u32]) -> Result<(u32, bool, Child), Error> {
         let ops = self.ops;
         let hostapd = self.settings.hostapd.clone();
         if !hostapd.exists() {
@@ -522,9 +550,18 @@ impl Setup<'_> {
         let run = &self.settings.run_dir;
         let conf = run.file("hostapd.conf");
         let log = run.file("hostapd.log");
-        for &f in freqs {
+        // Each channel wide first, where stations make use of that, then
+        // narrow: a neighbour's AP or the regulatory domain can rule wide out.
+        let wide = self.station.quirk.ap_stations;
+        let tries = freqs.iter().flat_map(|&f| {
+            [true, false]
+                .into_iter()
+                .filter(move |w| !w || (wide && f > 5000))
+                .map(move |w| (f, w))
+        });
+        for (f, wide) in tries {
             let channel = social_channel(f).expect("a social channel");
-            write_hostapd_conf(&conf, channel)
+            write_hostapd_conf(&conf, channel, wide)
                 .map_err(|e| Error::no_radio(format!("{}: {e}", conf.display())))?;
             let mut child = spawn_hostapd(&hostapd, &conf, &log)
                 .map_err(|e| Error::no_radio(format!("Couldn't start hostapd: {e}")))?;
@@ -538,9 +575,10 @@ impl Setup<'_> {
                 matches!(child.try_wait(), Ok(None)) && ops.link_freq(AP) == Some(f)
             });
             if started {
-                return Ok((f, child));
+                return Ok((f, wide, child));
             }
-            tracing::info!("no hidden AP on {f} MHz");
+            let width = if wide { " 80 MHz wide" } else { "" };
+            tracing::info!("no hidden AP on {f} MHz{width}");
             process.stop(Duration::from_secs(2));
             let _ = child.wait();
         }
@@ -646,16 +684,25 @@ fn cell_mac(ops: &dyn Ops, iface: &str, mac: MacAddr) {
 
 /// A hidden, WPA2-protected AP with a random name and passphrase, so
 /// nothing ever joins it: it's there for its MAC to ACK the phone.
-fn write_hostapd_conf(path: &Path, channel: u8) -> std::io::Result<()> {
+fn write_hostapd_conf(path: &Path, channel: u8, wide: bool) -> std::io::Result<()> {
     use std::io::Write;
     let mut random = [0u8; 20];
     std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut random)?;
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     let conf = format!(
-        "interface={AP}\ndriver=nl80211\nssid=owly-{}\nignore_broadcast_ssid=1\nhw_mode={}\nchannel={channel}\nieee80211n=1\nbeacon_int=1000\nwpa=2\nwpa_key_mgmt=WPA-PSK\nrsn_pairwise=CCMP\nwpa_passphrase={}\n",
+        "interface={AP}\ndriver=nl80211\nssid=owly-{}\nignore_broadcast_ssid=1\nhw_mode={}\nchannel={channel}\nieee80211n=1\nbeacon_int=1000\nwpa=2\nwpa_key_mgmt=WPA-PSK\nrsn_pairwise=CCMP\nwpa_passphrase={}\n{}",
         hex(&random[..4]),
         if channel == 6 { "g" } else { "a" },
         hex(&random[4..]),
+        if wide {
+            // The 80 MHz block 44 or 149 is in, by its centre channel.
+            format!(
+                "ieee80211ac=1\nht_capab=[HT40+][SHORT-GI-20][SHORT-GI-40]\nvht_oper_chwidth=1\nvht_oper_centr_freq_seg0_idx={}\n",
+                if channel == 44 { 42 } else { 155 }
+            )
+        } else {
+            String::new()
+        },
     );
     let mut f = std::fs::OpenOptions::new()
         .write(true)

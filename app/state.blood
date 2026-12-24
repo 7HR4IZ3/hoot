@@ -1,0 +1,358 @@
+/// What Hoot knows, and how the bridge's events and the user's clicks change it.
+namespace hoot
+
+/// One line from the bridge. Every event carries every field.
+@derive(std.Json)
+pub struct Event {
+    event: str
+    id: str = ""
+    name: str = ""
+    title: str = ""
+    text: str = ""
+    count: u64 = 0
+    done: u64 = 0
+    total: u64 = 0
+    rate: u64 = 0
+    seconds: u64 = 0
+    on: bool = false
+    incoming: bool = false
+    device: str = ""
+    files: Vec<File> = []
+}
+
+@derive(std.Json)
+pub struct File { id: u64, name: str, folder: str = "", size: u64 = 0 }
+
+pub struct Device { id: str, name: str }
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    /// Someone wants to send something here.
+    Asking
+    /// The other device hasn't answered yet.
+    Waiting
+    Moving
+    Done
+    Declined
+    Failed
+}
+
+pub struct Transfer {
+    id: str
+    /// The device it goes to; empty when it comes here.
+    device: str = ""
+    peer: str = ""
+    title: str = ""
+    count: u64 = 0
+    done: u64 = 0
+    total: u64 = 0
+    rate: u64 = 0
+    /// Seconds left to answer.
+    left: u64 = 0
+    phase: Phase = .Waiting
+    incoming: bool = false
+    /// Why it failed, or the link that came.
+    text: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Radio { Off, Starting, Up, Failed }
+
+/// What the user did. Things are called by id, since lists change between a draw and a click.
+@derive(Eq)
+pub enum Msg {
+    Nothing
+    Poll
+    Frame
+    Focus(bool)
+    /// A choice in the visibility control.
+    Visible(u64)
+    Pick
+    Sheet(bool)
+    Open(u64)
+    Remove(u64)
+    /// Forgets the files and goes back to the start.
+    Leave
+    SendTo(str)
+    Accept(str)
+    Decline(str)
+    Cancel(str)
+    /// Takes a finished transfer off the list.
+    Dismiss(str)
+    Folder
+    Link(str)
+}
+
+pub struct State {
+    radio: Radio = .Starting
+    /// Others can see this computer now.
+    on: bool = false
+    /// Seconds of being visible left; 0 for no end.
+    left: u64 = 0
+    /// Index into `CHOICES`.
+    choice: u64 = 1
+    name: str = ""
+    /// Why the radio didn't start.
+    trouble: str = ""
+    notice: str = ""
+    devices: Vec<Device> = []
+    files: Vec<File> = []
+    transfers: Vec<Transfer> = []
+    /// The page for choosing who gets the files is up, and the list of files over it.
+    sending: bool = false
+    sheet: bool = false
+    focused: bool = true
+    /// The bridge is gone, and nothing works without it.
+    lost: bool = false
+    /// Fonts are in.
+    dressed: bool = false
+    /// Commands for the bridge, sent after each turn.
+    out: Vec<str> = []
+}
+
+/// How long to be visible, and what the control calls it. 0 is without end.
+pub const CHOICES: [str; 4] = ["Off", "10 min", "1 hour", "Always"]
+pub const SECONDS: [u64; 4] = [0, 600, 3600, 0]
+pub const ASK_SECONDS: u64 = 15
+
+/// Text as a JSON string.
+priv fn quoted(s: str) -> str { std.json.encode<str>(s) }
+
+pub fn Transfer.busy(t: Transfer) -> bool { t.phase is .Asking | .Waiting | .Moving }
+
+pub fn Transfer.level(t: Transfer) -> f32 {
+    match t.phase {
+        .Asking => t.left.to_f32() / ASK_SECONDS.to_f32()
+        .Moving => if t.total > 0 { ui.clamp01(t.done.to_f32() / t.total.to_f32()) } else { 0.0 }
+        .Waiting => 0.0
+        _ => 1.0
+    }
+}
+
+pub fn State.bytes(s: State) -> u64 {
+    let n: u64 = 0
+    for f in s.files { n += f.size }
+    n
+}
+
+/// Where in the list the transfer to `device` is.
+pub fn State.sent_to(s: State, device: str) -> Option<u64> { s.transfers.find_index { t => t.device == device } }
+
+/// How far everything that's moving is, from 0 to 1, or nothing when nothing is.
+pub fn State.overall(s: State) -> Option<f32> {
+    let done: u64 = 0
+    let total: u64 = 0
+    for t in s.transfers {
+        if t.phase is .Moving && t.total > 0 {
+            done += std.num.min<u64>(t.done, t.total)
+            total += t.total
+        }
+    }
+    if total == 0 { return .None }
+    .Some(done.to_f32() / total.to_f32())
+}
+
+priv fn drop_transfer(mut s: State, id: str) {
+    let at: Option<u64> = s.transfers.find_index { t => t.id == id }
+    if at is .Some(i) { let _ = s.transfers.try_remove(i) }
+}
+
+/// Brings the transfer an event is about up to date, adding it when it's new.
+priv fn track(mut s: State, e: Event, phase: Phase) {
+    let at: Option<u64> = s.transfers.find_index { t => t.id == e.id }
+    let i = match at {
+        .Some(i) => i
+        .None => {
+            // A new try takes the place of how the last one to that device ended.
+            if !e.incoming { s.transfers.retain { t => t.device != e.device } }
+            s.transfers.push(Transfer { id: e.id.clone(), device: e.device.clone(), incoming: e.incoming })
+            s.transfers.len() - 1
+        }
+    }
+    s.transfers[i].peer = e.name.clone()
+    s.transfers[i].title = e.title.clone()
+    s.transfers[i].count = e.count
+    s.transfers[i].total = e.total
+    s.transfers[i].left = e.seconds
+    s.transfers[i].text = e.text.clone()
+    s.transfers[i].phase = phase
+    // The first word of progress has no numbers yet.
+    s.transfers[i].done = std.num.max<u64>(e.done, if phase is .Moving { s.transfers[i].done } else { 0u64 })
+    if e.rate > 0 { s.transfers[i].rate = e.rate }
+}
+
+pub fn apply(mut s: State, move e: Event) {
+    let kind: view str = e.event
+    if kind == "hello" {
+        s.name = e.name.clone()
+    } else if kind == "radio" {
+        let what: view str = e.title
+        s.radio = if what == "up" { .Up } else if what == "starting" { .Starting } else if what == "failed" { .Failed } else { .Off }
+        if s.radio is .Failed {
+            s.trouble = e.text.clone()
+            s.on = false
+            s.choice = 0
+        }
+    } else if kind == "visible" {
+        s.on = e.on
+        s.left = e.seconds
+        if !e.on && s.radio is .Up { s.choice = 0 }
+    } else if kind == "files" {
+        s.files = e.files.clone()
+        s.notice = ""
+        if s.files.is_empty() {
+            s.sending = false
+            s.sheet = false
+        } else {
+            s.sending = true
+        }
+    } else if kind == "device" {
+        let at: Option<u64> = s.devices.find_index { d => d.id == e.id }
+        if at is .Some(i) {
+            if e.on { s.devices[i].name = e.name.clone() } else { let _ = s.devices.try_remove(i) }
+        } else if e.on {
+            s.devices.push(Device { id: e.id.clone(), name: e.name.clone() })
+        }
+    } else if kind == "asking" {
+        track(mut s, e, .Asking)
+    } else if kind == "waiting" {
+        track(mut s, e, .Waiting)
+    } else if kind == "progress" {
+        track(mut s, e, .Moving)
+    } else if kind == "done" {
+        track(mut s, e, .Done)
+    } else if kind == "declined" {
+        track(mut s, e, .Declined)
+    } else if kind == "failed" {
+        track(mut s, e, .Failed)
+    } else if kind == "withdrawn" || kind == "cancelled" {
+        drop_transfer(mut s, e.id)
+    } else if kind == "notice" {
+        s.notice = e.text.clone()
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    match msg {
+        .Nothing | .Poll | .Frame => {}
+        .Focus(f) => s.focused = f
+        .Visible(i) => {
+            s.choice = i
+            s.notice = ""
+            if i == 0 {
+                s.out.push("{\"cmd\":\"hide\"}")
+            } else {
+                if s.radio is .Failed | .Off { s.radio = .Starting }
+                s.out.push("{\"cmd\":\"visible\",\"seconds\":${SECONDS[i]}}")
+            }
+        }
+        .Pick => { s.notice = ""; s.out.push("{\"cmd\":\"pick\"}") }
+        .Sheet(up) => s.sheet = up && !s.files.is_empty()
+        .Open(id) => s.out.push("{\"cmd\":\"open\",\"file\":$id}")
+        .Remove(id) => {
+            // Gone at once; the bridge's list follows.
+            s.files.retain { f => f.id != id }
+            s.out.push("{\"cmd\":\"remove\",\"file\":$id}")
+        }
+        .Leave => {
+            s.files.clear()
+            s.sending = false
+            s.sheet = false
+            s.notice = ""
+            // What was sent has been seen on the devices; what's still going moves to the list.
+            s.transfers.retain { t => t.incoming || t.busy() }
+            s.out.push("{\"cmd\":\"clear\"}")
+        }
+        .SendTo(id) => {
+            s.notice = ""
+            s.out.push("{\"cmd\":\"send\",\"device\":${quoted(id)}}")
+        }
+        .Accept(id) => answer(mut s, id, true)
+        .Decline(id) => answer(mut s, id, false)
+        .Cancel(id) => s.out.push("{\"cmd\":\"cancel\",\"id\":${quoted(id)}}")
+        .Dismiss(id) => drop_transfer(mut s, id)
+        .Folder => s.out.push("{\"cmd\":\"open_folder\"}")
+        .Link(id) => s.out.push("{\"cmd\":\"open_link\",\"id\":${quoted(id)}}")
+    }
+}
+
+priv fn answer(mut s: State, id: str, yes: bool) {
+    let at: Option<u64> = s.transfers.find_index { t => t.id == id && t.phase is .Asking }
+    let .Some(i) = at else { return }
+    s.out.push("{\"cmd\":\"answer\",\"id\":${quoted(id)},\"accept\":$yes}")
+    if yes { s.transfers[i].phase = .Moving } else { let _ = s.transfers.try_remove(i) }
+}
+
+/// Whether something on screen moves by itself.
+pub fn moving(s: State) -> bool {
+    if s.lost { return false }
+    for t in s.transfers { if t.phase is .Waiting || (t.phase is .Moving && t.total == 0) { return true } }
+    s.focused && !s.sheet && (s.on || s.sending || s.radio is .Starting)
+}
+
+// --- Words
+
+/// `12.4 MB`, as phones count: in thousands.
+pub fn size_text(n: u64) -> str {
+    if n < 1000 { return if n == 1 { "1 byte" } else { "$n bytes" } }
+    let units = ["KB", "MB", "GB", "TB"]
+    let unit: u64 = 1000
+    let i: u64 = 0
+    while i < 3 && n >= unit * 1000 {
+        unit *= 1000
+        i += 1
+    }
+    let tenths = n / (unit / 10)
+    let whole = tenths / 10
+    if whole >= 100 || i == 0 { return "$whole ${units[i]}" }
+    "$whole.${tenths % 10} ${units[i]}"
+}
+
+/// `9:41`, or `1:00:00`.
+pub fn clock_text(s: u64) -> str {
+    if s >= 3600 { "${s / 3600}:${pad2(s / 60 % 60)}:${pad2(s % 60)}" } else { "${s / 60}:${pad2(s % 60)}" }
+}
+
+priv fn pad2(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+pub fn left_text(bytes: u64, rate: u64) -> str {
+    if rate == 0 { return "" }
+    let s = bytes / rate + 1
+    if s < 60 { "$s s left" } else { "${(s + 30) / 60} min left" }
+}
+
+pub fn files_text(n: u64) -> str { if n == 1 { "1 file" } else { "$n files" } }
+
+/// The first letters of up to two words.
+pub fn initials(name: str) -> str {
+    let out: str = ""
+    let n: u64 = 0
+    let fresh = true
+    for c in name.chars() {
+        let gap = c == ' ' || c == '-' || c == '_'
+        if fresh && !gap && n < 2 {
+            let up: u32 = if c >= 'a' && c <= 'z' { c - 32 } else { c }
+            out.push(std.text.from_scalar(up))
+            n += 1
+        }
+        fresh = gap
+    }
+    out
+}
+
+/// A file's kind, from its name: `JPG`. At most 4 letters.
+pub fn ending(name: str) -> str {
+    let dot: Option<u64> = .None
+    let raw = std.bytes.of_str(name)
+    for i in 1..std.num.max<u64>(raw.len(), 1) { if raw[i] == '.' { dot = .Some(i) } }
+    let .Some(at) = dot else { return "" }
+    let out: str = ""
+    for i in at + 1..raw.len() {
+        let c = raw[i]
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !letter { return "" }
+        let up: u8 = if c >= 'a' && c <= 'z' { c - 32 } else { c }
+        out.push(std.text.from_scalar(up.to_u32()))
+    }
+    if out.len() > 4 { "" } else { out }
+}

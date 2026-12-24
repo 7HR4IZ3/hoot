@@ -1,0 +1,111 @@
+namespace hoot
+
+priv fn say(mut s: State, line: str) fails { std.json.Bad } { apply(mut s, std.json.decode<Event>(line)?) }
+
+priv fn click(mut s: State, move msg: Msg) {
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, move msg, mut cmds)
+}
+
+test "two arrive at once, and each keeps its own state" {
+    let s = State {}
+    say(mut s, r#"{"event":"asking","id":"in-1","name":"Jane","title":"a.jpg","count":2,"total":100,"seconds":15,"incoming":true}"#)?
+    say(mut s, r#"{"event":"asking","id":"in-2","name":"Sam","title":"b.jpg","count":1,"total":50,"seconds":15,"incoming":true}"#)?
+    click(mut s, .Accept("in-2"))
+    assert s.out[0] == r#"{"cmd":"answer","id":"in-2","accept":true}"#
+    assert s.transfers[0].phase is .Asking && s.transfers[1].phase is .Moving
+    say(mut s, r#"{"event":"progress","id":"in-2","name":"Sam","title":"b.jpg","count":1,"done":25,"total":50,"rate":10,"incoming":true}"#)?
+    assert s.transfers[1].done == 25 && s.transfers[1].level() == 0.5
+    click(mut s, .Accept("in-1"))
+    say(mut s, r#"{"event":"progress","id":"in-1","name":"Jane","title":"a.jpg","count":2,"done":50,"total":100,"incoming":true}"#)?
+    assert (s.overall() ?? 0.0) == 0.5
+    say(mut s, r#"{"event":"done","id":"in-1","name":"Jane","title":"a.jpg","count":2,"done":100,"total":100,"incoming":true}"#)?
+    assert s.transfers[0].phase is .Done && s.transfers[1].phase is .Moving
+    click(mut s, .Dismiss("in-1"))
+    assert s.transfers.len() == 1 && s.transfers[0].id == "in-2"
+}
+
+test "an answer after the request is gone sends nothing" {
+    let s = State {}
+    say(mut s, r#"{"event":"asking","id":"in-7","name":"Jane","incoming":true}"#)?
+    say(mut s, r#"{"event":"withdrawn","id":"in-7"}"#)?
+    click(mut s, .Accept("in-7"))
+    assert s.out.is_empty() && s.transfers.is_empty()
+}
+
+test "progress never goes back" {
+    let s = State {}
+    say(mut s, r#"{"event":"progress","id":"in-1","done":40,"total":100,"incoming":true}"#)?
+    say(mut s, r#"{"event":"progress","id":"in-1","done":0,"total":100,"incoming":true}"#)?
+    assert s.transfers[0].done == 40
+}
+
+test "sending to two devices, and trying one again" {
+    let s = State {}
+    say(mut s, r#"{"event":"files","files":[{"id":1,"name":"a.pdf","folder":"~","size":5},{"id":2,"name":"b.pdf","folder":"~","size":7}]}"#)?
+    assert s.sending && s.bytes() == 12
+    say(mut s, r#"{"event":"device","id":"x","name":"Jane","on":true}"#)?
+    say(mut s, r#"{"event":"device","id":"y","name":"Sam \"S\"","on":true}"#)?
+    click(mut s, .SendTo("x"))
+    assert s.out[0] == r#"{"cmd":"send","device":"x"}"#
+    say(mut s, r#"{"event":"waiting","id":"out-1","name":"Jane","device":"x"}"#)?
+    say(mut s, r#"{"event":"waiting","id":"out-2","name":"Sam","device":"y"}"#)?
+    say(mut s, r#"{"event":"declined","id":"out-1","name":"Jane","device":"x"}"#)?
+    assert s.transfers.len() == 2 && s.transfers[s.sent_to("x") ?? 9].phase is .Declined
+    say(mut s, r#"{"event":"waiting","id":"out-3","name":"Jane","device":"x"}"#)?
+    assert s.transfers.len() == 2 && s.transfers[s.sent_to("x") ?? 9].id == "out-3"
+    say(mut s, r#"{"event":"done","id":"out-2","name":"Sam","device":"y"}"#)?
+    click(mut s, .Leave)
+    assert !s.sending && s.transfers.len() == 1 && s.transfers[0].id == "out-3"
+}
+
+test "files can be removed until none are left" {
+    let s = State {}
+    say(mut s, r#"{"event":"files","files":[{"id":1,"name":"a.pdf"},{"id":2,"name":"b.pdf"}]}"#)?
+    click(mut s, .Sheet(true))
+    click(mut s, .Remove(1))
+    assert s.sheet && s.files.len() == 1 && s.files[0].id == 2
+    assert s.out[0] == r#"{"cmd":"remove","file":1}"#
+    say(mut s, r#"{"event":"files","files":[]}"#)?
+    assert !s.sending && !s.sheet
+}
+
+test "a radio that fails says why and turns the control off" {
+    let s = State {}
+    say(mut s, r#"{"event":"radio","title":"failed","text":"No Wi-Fi."}"#)?
+    assert s.radio is .Failed && s.choice == 0 && s.trouble == "No Wi-Fi."
+    click(mut s, .Visible(1))
+    assert s.radio is .Starting && s.out[0] == r#"{"cmd":"visible","seconds":600}"#
+}
+
+test "being visible running out turns the control off" {
+    let s = State {}
+    say(mut s, r#"{"event":"radio","title":"up","on":true}"#)?
+    say(mut s, r#"{"event":"visible","on":true,"seconds":1}"#)?
+    assert s.choice == 1
+    say(mut s, r#"{"event":"visible","on":false}"#)?
+    assert s.choice == 0 && !s.on
+}
+
+test "sizes, times and names" {
+    assert size_text(1) == "1 byte" && size_text(999) == "999 bytes"
+    assert size_text(1000) == "1 KB" && size_text(38_200_000) == "38.2 MB" && size_text(250_000_000) == "250 MB"
+    assert size_text(1_500_000_000) == "1.5 GB"
+    assert clock_text(581) == "9:41" && clock_text(5) == "0:05" && clock_text(3600) == "1:00:00"
+    assert left_text(100, 0) == "" && left_text(10, 100) == "1 s left" && left_text(600, 10) == "1 min left"
+    assert initials("living room") == "LR" && initials("") == "" && initials("Émile") == "É"
+    assert ending("a.jpeg") == "JPEG" && ending("x.tar.gz") == "GZ" && ending("README") == "" && ending(".bashrc") == ""
+    assert ending("a.verylong") == "" && ending("") == "" && ending("a.b c") == ""
+    assert shape_of("Jane’s iPhone") is .Phone && shape_of("my-laptop") is .Other
+}
+
+test "a click on Accept, in the window, sends the answer" {
+    let s = State { on: true }
+    say(mut s, r#"{"event":"asking","id":"in-3","name":"Jane","title":"a.jpg","count":1,"total":9,"seconds":15,"incoming":true}"#)?
+    let w = ui.Scene.open<Msg>(256, 440.0, 740.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let at = ui.key("root").child("page").child("list").child("t-in-3").child("answer").child("accept")
+    w.input_with(mut s, .Activate { id: at }, draw, { mut s, move m, move c => { on(mut s, move m, mut c); move c } })
+    assert s.out.len() == 1 && s.out[0] == r#"{"cmd":"answer","id":"in-3","accept":true}"#
+}

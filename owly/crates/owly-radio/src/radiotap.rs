@@ -143,6 +143,15 @@ pub fn tx_header(rate: TxRate, no_ack: bool) -> Vec<u8> {
             // Known: bandwidth, MCS, guard interval. 20 MHz.
             fields.extend_from_slice(&[0x07, if sgi { 0x04 } else { 0 }, mcs]);
         }
+        TxRate::Ht40 { mcs } => {
+            if no_ack {
+                present |= 1 << TX_FLAGS;
+                fields.extend_from_slice(&F_TX_NOACK.to_le_bytes());
+            }
+            present |= 1 << MCS;
+            // The same known fields: 40 MHz, long guard interval.
+            fields.extend_from_slice(&[0x07, 0x01, mcs]);
+        }
     }
     let len = 8 + fields.len();
     let mut out = Vec::with_capacity(len);

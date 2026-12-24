@@ -1,0 +1,58 @@
+/// `hoot --shot MODE FILE.png` draws one screen without a window, to look at the design.
+namespace hoot
+
+priv fn some(id: str, peer: str, title: str, phase: Phase, done: u64, incoming: bool) -> Transfer {
+    Transfer {
+        id: id.clone(), device: if incoming { "" } else { peer.clone() }, peer: peer.clone(), title: title.clone()
+        count: 3, done, total: 38_200_000, rate: 5_100_000, left: 11, phase, incoming
+    }
+}
+
+pub fn sample(name: str) -> State {
+    let s = State { name: "my-laptop", radio: .Up, on: true, left: 581 }
+    let n: view str = name
+    if n == "off" {
+        s.on = false
+        s.choice = 0
+        s.radio = .Off
+    } else if n == "error" {
+        s.on = false
+        s.choice = 0
+        s.radio = .Failed
+        s.trouble = "Wi-Fi isn't connected, and AirDrop shares its channel. Connect to Wi-Fi and try again."
+    } else if n == "asking" {
+        s.transfers.push(some("1", "Jane’s iPhone", "IMG_2041.HEIC", .Asking, 0, true))
+    } else if n == "busy" {
+        s.transfers.push(some("2", "MacBook Pro", "Keynote final.key", .Moving, 24_300_000, true))
+        s.transfers.push(some("1", "Jane’s iPhone", "IMG_2041.HEIC", .Asking, 0, true))
+        s.transfers.push(some("3", "studio-pc", "drums.wav", .Done, 0, true))
+    } else if n != "home" {
+        s.sending = true
+        let names = ["Beach at sunset, final edit.jpg", "Invoice 2041.pdf", "drums.wav", "Makefile"]
+        for i in 0..4u64 { s.files.push(File { id: i, name: names[i].clone(), folder: "~/Pictures", size: 4_600_000 * (i + 1) }) }
+        if n != "looking" {
+            for d in ["Jane’s iPhone", "MacBook Pro", "iPad"] { s.devices.push(Device { id: d.clone(), name: d.clone() }) }
+        }
+        if n == "sending" {
+            s.transfers.push(some("1", "Jane’s iPhone", "a", .Moving, 24_300_000, false))
+            s.transfers.push(some("2", "MacBook Pro", "a", .Done, 0, false))
+            s.transfers.push(some("3", "iPad", "a", .Waiting, 0, false))
+        }
+        if n == "sheet" { s.sheet = true }
+    }
+    s
+}
+
+pub fn shot(name: str, path: str, dir: str, w: f32, h: f32) -> u8 needs { ui.WindowHost } {
+    let s = sample(name)
+    let r = ui.app.Runner.open_headless<Win, Msg>()
+    defer r.close()
+    let i: u64 = 0
+    while i < 12 && r.next(mut s, { s, mut sh => shell_at(s, mut sh, w, h) }, { _, s, mut v => draw(s, mut v) }, on) {
+        if !s.dressed { dress(mut r, mut s, dir) }
+        i += 1
+    }
+    let ok = false
+    let _ = r.with_window(.Main) { mut w => ok = w.screenshot(path) }
+    if ok { 0 } else { 1 }
+}

@@ -109,6 +109,11 @@ pub struct Config {
     pub no_ack: bool,
     /// Accept a peer's Block Ack session (AWDL-15).
     pub accept_addba: bool,
+    /// What to tell peers this radio receives. They hold to it, so it has
+    /// to be true of the radio's channel width as it's set up.
+    pub ht: HtCapabilities,
+    /// Announce VHT on 80 MHz too ([`tlv::VHT_80`]).
+    pub vht: bool,
     /// Send unicast packets to one peer as A-MSDUs, up to the peer's limit.
     pub amsdu: bool,
     /// The largest frame the radio takes, MAC header included.
@@ -137,6 +142,8 @@ impl Config {
             rate: TxRate::BASIC,
             no_ack,
             accept_addba: false,
+            ht: HtCapabilities::ONE_STREAM,
+            vht: false,
             amsdu: false,
             max_frame: 2304,
             rssi_threshold: Some(-65),
@@ -169,8 +176,6 @@ pub struct Stats {
 
 /// Announced in the Version TLV: macOS, as legacy announced.
 const DEVCLASS: u8 = tlv::devclass::MACOS;
-/// What the HT Capabilities TLV announces.
-const HT: HtCapabilities = HtCapabilities::ONE_STREAM;
 /// PSFs every 110 TU (§3.2).
 const PSF_INTERVAL_TU: u16 = 110;
 /// Peers unheard for this long are dropped: 5 s, as legacy patch `owl-07`
@@ -698,7 +703,8 @@ impl Node {
             psf_interval_tu: PSF_INTERVAL_TU,
             sequence: &self.sequence,
             election: &self.election,
-            ht: Some(HT),
+            ht: Some(self.cfg.ht),
+            vht: self.cfg.vht,
         };
         let mif = subtype == frame::subtype::MIF;
         let bytes = frame::action_frame(self.cfg.addr, seq, subtype, now.micros() as u32, |out| {
@@ -817,7 +823,7 @@ impl Node {
                 continue;
             }
             let peer = &self.peers[&dst];
-            let rate = self.cfg.rate.for_peer(peer.ht.as_ref());
+            let rate = self.cfg.rate.at(peer.rssi).for_peer(peer.ht.as_ref());
             let mut batch = Vec::from([q]);
             if self.cfg.amsdu && peer.ht.is_some() {
                 let limit = peer

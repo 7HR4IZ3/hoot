@@ -182,7 +182,10 @@ pub fn find_station(ops: &dyn Ops, settings: &Settings) -> Result<Station, Missi
     let mut quirk = quirk.clone();
     // Concurrent mode keeps Wi-Fi connected; with none to keep, exclusive
     // mode runs instead, as it did on these cards before.
-    if quirk.mode == Mode::Concurrent && ops.link_freq(&name).is_none() {
+    // Likewise for a shared card that can do both.
+    let beside_wifi =
+        quirk.mode == Mode::Concurrent || (quirk.mode == Mode::Shared && quirk.exclusive_offline);
+    if beside_wifi && ops.link_freq(&name).is_none() {
         quirk.mode = Mode::Exclusive;
         quirk.issues = vec![
             "Wi-Fi isn't connected, so AirDrop runs in exclusive mode. Connected, it runs beside Wi-Fi and keeps it up.".into(),

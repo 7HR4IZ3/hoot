@@ -90,7 +90,7 @@ pub async fn receive(
             event = events.recv() => {
                 let Some(event) = event else { return Ok(()) };
                 let event = match event {
-                    ReceiverEvent::Discovered { .. } => continue,
+                    ReceiverEvent::Discovered { .. } | ReceiverEvent::Progress { .. } => continue,
                     ReceiverEvent::Request(request) => {
                         let items = match &request.ask.offer {
                             Offer::Files(files) => files.iter().map(|file| file.name.clone()).collect(),

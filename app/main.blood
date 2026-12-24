@@ -1,0 +1,114 @@
+/// Hoot: AirDrop for this computer. The window is here; the radio and the transfers are in
+/// `hoot-bridge`, a child process that talks in lines of JSON.
+namespace hoot
+
+@derive(Copy, Eq)
+priv enum Win { Main }
+
+priv fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) { shell_at(s, mut sh, 440.0, 740.0) }
+
+priv fn shell_at(s: State, mut sh: ui.app.Shell<Win, Msg>, w: f32, h: f32) {
+    sh.window_with(.Main, "Hoot", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size.new(w, h), min: .Some(ui.app.Size.new(360.0, 560.0)) }
+    })
+    sh.on_change { w => .Focus(w.focused) }
+    sh.every("poll", std.time.millis(50), .Poll)
+    if moving(s) { sh.every("frame", std.time.millis(16), .Frame) }
+}
+
+/// The folder this program is in, with the bridge and the fonts.
+priv fn base() -> str needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("HOOT_HOME") is .Some(dir) { return dir }
+    let me = std.sys.Process.self_path() ?? ""
+    std.path.parent(me) ?? "."
+}
+
+priv fn dress(mut r: ui.app.Runner<Win, Msg>, mut s: State, dir: str) needs { ui.WindowHost } {
+    r.font(TEXT, "$dir/fonts/Inter-Regular.ttf")
+    r.font(MEDIUM, "$dir/fonts/Inter-Medium.ttf")
+    r.font(SEMI, "$dir/fonts/Inter-SemiBold.ttf")
+    r.font(DISPLAY, "$dir/fonts/InterDisplay-SemiBold.ttf")
+    s.dressed = true
+    r.invalidate_all()
+}
+
+/// Takes in every whole line the bridge has written.
+priv fn take(mut s: State, mut buf: std.bytes.Bytes) -> bool {
+    let changed = false
+    loop {
+        let end: Option<u64> = .None
+        let all = buf.view_of()
+        for i in 0..all.len() { if all[i] == '\n' { end = .Some(i); break } }
+        let .Some(n) = end else { break }
+        let line = std.text.from_utf8_slice(all[0..n]) ?? ""
+        buf.consume(n + 1)
+        if (try std.json.decode<Event>(line)).ok() is .Some(e) {
+            apply(mut s, move e)
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn window(move args: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Process } {
+    let dir = base()
+    let cmd = std.sys.command("$dir/hoot-bridge")
+    cmd.args.push("bridge")
+    cmd.args.push("--visible")
+    cmd.args.push("600")
+    if std.sys.Env.var("HOOT_BRIDGE_ARGS") is .Some(more) {
+        for a in more.split(" ") { cmd.args.push(a.clone()) }
+    }
+    if args.len() > 0 { cmd.args.push("--") }
+    for a in args { cmd.args.push(a.clone()) }
+    let how = std.sys.SpawnOptions { stderr: .Inherit, ..std.sys.SpawnOptions.piped() }
+    let spawned: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(cmd, how)?) } catch { std.sys.IoError { .. } => .None }
+    let s = State {}
+    // For tests: no window, and the latest picture of it in this file.
+    let film = std.sys.Env.var("HOOT_FILM")
+    let r = if film.is_some() { ui.app.Runner.open_headless<Win, Msg>() } else { ui.app.Runner.open<Win, Msg>() }
+    defer r.close()
+    let .Some(child) = move spawned else {
+        s.lost = true
+        while r.next(mut s, shell, { _, s, mut v => draw(s, mut v) }, on) {
+            if !s.dressed { dress(mut r, mut s, dir) }
+        }
+        return 1
+    }
+    let buf = std.bytes.Bytes.new()
+    while r.next(mut s, shell, { _, s, mut v => draw(s, mut v) }, on) {
+        if !s.dressed { dress(mut r, mut s, dir) }
+        if s.lost { continue }
+        let alive = try {
+            for line in s.out { child.write_all("$line\n")? }
+            child.read_stdout_within(mut buf, 0)? > 0
+        } catch {
+            std.sys.IoError { kind, .. } => kind is .TimedOut
+        }
+        s.out.clear()
+        if take(mut s, mut buf) { r.invalidate_all() }
+        if film is .Some(path) { let _ = r.with_window(.Main) { mut w => let _ = w.screenshot(path) } }
+        if !alive {
+            s.lost = true
+            s.on = false
+            r.invalidate_all()
+        }
+    }
+    // Its input closing tells the bridge to give the radio back.
+    child.close_stdin()
+    let ended = child.wait_within(8_000_000_000) ?? .None
+    if ended is .None { child.abort() } else { let _ = try child.close_exit() }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host } {
+        let args = std.os.args()
+        if args.len() >= 3 && args[0] == "--shot" { 
+            let w = if args.len() > 4 { std.num.parse_u64(args[3]) ?? 440 } else { 440u64 }
+            let h = if args.len() > 4 { std.num.parse_u64(args[4]) ?? 740 } else { 740u64 }
+            return shot(args[1], args[2], base(), w.to_f32(), h.to_f32())
+        }
+        window(move args)
+    }
+}
