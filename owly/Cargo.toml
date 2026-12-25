@@ -19,3 +19,30 @@ repository = "https://github.com/t4t5/owly"
 [workspace.lints.rust]
 # Code that needs unsafe allows it locally, with a SAFETY comment.
 unsafe_code = "deny"
+
+# Debug builds are what tests run against. They keep file and line numbers for our own code and drop the rest, which
+# halves what the linker needs. The compressors are optimised: without that a send in tests/bridge_e2e.py takes longer
+# than the other end of the test waits.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.dev.package.adler2]
+opt-level = 3
+
+[profile.dev.package.crc32fast]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.ring]
+opt-level = 3
+
+[profile.dev.package.simd-adler32]
+opt-level = 3
