@@ -119,9 +119,16 @@ Leave Wi-Fi switched on, but disconnected. You can't join a network until Hoot i
 
 ### Speed
 
-On the RTL8852BE, a 13 MB video arrived at about 0.5 MB/s without a network. The service here has since been changed to
-register each phone with the card and use an 80 MHz channel, which should help a lot, but **that hasn't been measured
-yet**. While connected to a network, AirDrop shares its channel and stays slow.
+Measured on one laptop with an RTL8852BE, channel 149, not connected to any network:
+
+| | Speed | Transfer |
+|---|---|---|
+| Receiving | about 23 MB/s | a 186 MB video in 8 seconds |
+| Sending | about 5 MB/s | about 186 MB in just under 40 seconds, estimated from the radio's packet counts |
+
+That's one transfer each way, so expect yours to vary. Before the service registered each phone with the card and used an
+80 MHz channel, a 13 MB video arrived at about 0.5 MB/s. While connected to a network, AirDrop shares its channel and
+stays slow.
 
 ## Security
 
