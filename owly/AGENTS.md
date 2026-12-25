@@ -29,3 +29,11 @@ The generator keeps these rules, so keep them in mind when changing it or the da
 - A card's status in `hardware/cards.toml` stands until an `owly test-card` report gives it a new one. The machines listed there stay listed beside the reports' machines.
 
 `hardware/README.md` says how to add a report.
+
+## Trying a change to the app's bridge
+
+A debug build is enough, and is several times quicker to rebuild than the release one `build.sh` makes:
+
+```sh
+cargo build -p owly-cli && python3 ../tests/bridge_e2e.py target/debug/owly
+```
